@@ -483,6 +483,21 @@ export class ExternalEffectsGateway<TChannel extends string = string> {
               nowIso: holdNowIso,
               expectedAttemptCount: existing.attemptCount,
             });
+            if (held.status === "confirmed") {
+              return {
+                outcome: "confirmed_cached",
+                idempotencyKey,
+                channel: intent.channel,
+                deliveryClass,
+                alreadyExecuted: true,
+                requiresRepair: false,
+                externalId: held.externalId,
+                externalUrl: held.externalUrl,
+                error: null,
+                attemptCount: held.attemptCount,
+                meta: held.meta,
+              };
+            }
             if (held.status === "ambiguous_hold") {
               await this.ensureHoldNotified(held, intent, held.lastError ?? holdErr, this.nowFn().toISOString());
               return {

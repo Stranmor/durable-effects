@@ -20,24 +20,23 @@ Standard retry loops—and even durable workflow engines—share a classic blind
 3. Before the HTTP ACK reaches your worker (or before your worker commits its journal step), TCP resets, an upstream proxy returns `502`/`504`, or the worker receives `SIGKILL`.
 4. Your orchestrator retries—and executes a **duplicate external side effect** (or two overlapping workers race mid-flight and write twice).
 
-`durable-effects` closes this gap with a strict two-phase protocol persisted in PostgreSQL before any network I/O, active execution leases with explicit lease renewal (`ctx.renewLease()`) + ledger attempt fencing, explicit delivery classes per external target, and a seeded chaos simulator that proves zero duplicates across 1,500 brutal virtual days in under 2 seconds.
+`durable-effects` closes this gap with a strict two-phase protocol persisted in PostgreSQL before any network I/O, active execution leases with explicit lease renewal (`ctx.renewLease()`) + ledger attempt fencing, explicit delivery classes per external target, and a seeded chaos simulator that proves zero duplicates across 1,500 brutal virtual days in a few seconds (~2–4s).
 
 ---
 
 ## Architecture at a Glance
 
 ```mermaid
-flowchart TD
-  Caller["Worker / AI Agent"] -->|"1. Prepare (INSERT ON CONFLICT DO NOTHING)"| PG[("PostgreSQL Effect Ledger\nin_flight_unknown + lease")]
-  PG -->|"2. Lease Acquired (attempt_count = N)"| Ext["External API / Webhook"]
-  Ext -->|"ACK received"| Confirm["Fenced Commit (attempt_count = N)\n-> confirmed"]
-  Ext -.->|"TCP Drop / SIGKILL"| Retry["Retry After Lease Expiry"]
-  Retry -->|"3. Readback First"| RB{"Readback Result"}
-  RB -->|"Found"| Reconciled["confirmed_via_readback"]
-  RB -->|"Definitive Absence"| CAS["CAS Takeover (N+1)\nRe-execute safely"]
-  CAS -.-> Ext
-  RB -->|"Unknown / Strict"| Hold["ambiguous_hold +\nonAmbiguousHold alert"]
-  Confirm --> Safe(["Guaranteed: 0 Duplicate External Writes"])
+flowchart LR
+  Caller["Worker /\nAI Agent"] -->|"1. Prepare"| PG[("PG Ledger\nin_flight + lease")]
+  PG -->|"2. Lease N"| Ext["External API"]
+  Ext -->|"ACK"| Confirm["Fenced Commit\n(confirmed)"]
+  Ext -.->|"Drop / SIGKILL"| RB{"3. After Lease:\nReadback First"}
+  RB -->|"Found"| Reconciled["confirmed_\nvia_readback"]
+  RB -->|"Absent"| CAS["CAS N+1"]
+  CAS -.->|"Retry"| Ext
+  RB -->|"Unknown / Strict"| Hold["ambiguous_hold\n+ Alert"]
+  Confirm --> Safe(["0 Duplicate\nExternal Writes"])
   Reconciled --> Safe
   Hold --> Safe
 ```
@@ -75,11 +74,11 @@ While an active attempt still holds a live lease (`now < leaseExpiresAtIso`), co
 Every release publishes a prebuilt ESM + `.d.ts` tarball and `SHA256SUMS` on [GitHub Releases](https://github.com/Stranmor/durable-effects/releases):
 
 ```bash
-BASE="https://github.com/Stranmor/durable-effects/releases/download/v1.0.2"
-curl -fsSLO "${BASE}/durable-effects-1.0.2.tgz"
+BASE="https://github.com/Stranmor/durable-effects/releases/download/v1.0.3"
+curl -fsSLO "${BASE}/durable-effects-1.0.3.tgz"
 curl -fsSLO "${BASE}/SHA256SUMS"
 sha256sum -c SHA256SUMS
-npm install ./durable-effects-1.0.2.tgz   # or: bun add ./durable-effects-1.0.2.tgz
+npm install ./durable-effects-1.0.3.tgz   # or: bun add ./durable-effects-1.0.3.tgz
 ```
 
 ### Build & Run from Source

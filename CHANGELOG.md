@@ -4,6 +4,14 @@ All notable changes to `durable-effects` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and semantic versioning.
 
+## [1.0.3] - 2026-12-28
+
+### Fixed
+
+- **Dependabot Bun ecosystem, CodeQL, & Node 24-native Actions (`.github/dependabot.yml`, `.github/workflows/`):** Switched `.github/dependabot.yml` from `npm` to `bun` so `bun.lock` updates run cleanly, added SHA-pinned CodeQL static analysis (`javascript-typescript` and `actions`), and bumped `actions/checkout` (`v7.0.1`), `actions/setup-node` (`v7.2.0`), and `actions/attest-build-provenance` (`v4.2.2`) to eliminate Node 20 deprecation warnings.
+- **Concurrent confirmation consistency (`src/effects/gateway.ts`):** When a `readback_verified` adapter has no `readback` handler and a concurrent worker confirms the row before `markAmbiguousHold`, `ExternalEffectsGateway.execute()` now returns `confirmed_cached` immediately (matching `at_most_once_strict`).
+- **Documentation accuracy & layout (`README.md`):** Aligned the headline DST wall-time note (`~2–4s`) with the measured benchmark and CI timings, and tightened the architecture diagram into a compact horizontal flow.
+
 ## [1.0.2] - 2026-12-28
 
 ### Fixed

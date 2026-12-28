@@ -1105,4 +1105,65 @@ describe("ExternalEffectsGateway — PBT, lease concurrency, fencing & fail-clos
     await ledger.markHoldNotified({ idempotencyKey: inFlightKey, nowIso: "2026-06-01T16:00:03.000Z" });
     expect((await ledger.get(inFlightKey))?.meta.hold_notified).toBe(true);
   });
+
+  test("readback_verified without readback handler returns confirmed_cached if concurrent worker confirms before hold", async () => {
+    const ledger = new InMemoryEffectLedger<TestChannel>();
+    const payload = { invoice: "race-confirm-no-rb" };
+    const contentSha256 = computeCanonicalContentSha256(payload);
+    const idempotencyKey = computeEffectIdempotencyKey({
+      scope: "acme",
+      channel: "webhook",
+      entityId: "inv-no-rb-race",
+      contentSha256,
+    });
+    await ledger.beginAttempt({
+      idempotencyKey,
+      scope: "acme",
+      entityId: "inv-no-rb-race",
+      channel: "webhook",
+      deliveryClass: "readback_verified",
+      contentSha256,
+      nowIso: "2026-06-01T10:00:00.000Z",
+      leaseExpiresAtIso: "2026-06-01T10:00:10.000Z",
+    });
+
+    const racingLedger: typeof ledger = Object.create(ledger);
+    racingLedger.markAmbiguousHold = async (input) => {
+      await ledger.markConfirmed({
+        idempotencyKey: input.idempotencyKey,
+        externalId: "wh_raced_confirm",
+        externalUrl: null,
+        nowIso: "2026-06-01T10:00:15.000Z",
+        expectedAttemptCount: 1,
+      });
+      return ledger.markAmbiguousHold(input);
+    };
+
+    let writes = 0;
+    const gateway = new ExternalEffectsGateway<TestChannel>({
+      ledger: racingLedger,
+      now: () => new Date("2026-06-01T10:00:20.000Z"),
+      adapters: {
+        webhook: {
+          channel: "webhook",
+          deliveryClass: "readback_verified",
+          execute: async () => {
+            writes++;
+            return { externalId: "wh_dup", externalUrl: null };
+          },
+        },
+      },
+    });
+
+    const out = await gateway.execute({
+      scope: "acme",
+      entityId: "inv-no-rb-race",
+      channel: "webhook",
+      contentSha256,
+      payload,
+    });
+    expect(out.outcome).toBe("confirmed_cached");
+    expect(out.externalId).toBe("wh_raced_confirm");
+    expect(writes).toBe(0);
+  });
 });
