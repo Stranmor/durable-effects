@@ -4,6 +4,15 @@ All notable changes to `durable-effects` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and semantic versioning.
 
+## [1.0.5] - 2026-12-28
+
+### Fixed
+
+- **Sparse-array canonical JSON & fail-closed idempotency-key digests (`src/effects/gateway.ts`):** Iterated arrays by index in `canonicalJson()` so sparse array holes serialize deterministically as `{"$undefined":true}` (valid JSON, never `"[1,,3]"`), and enforced `normalizeContentSha256()` fail-closed inside `computeEffectIdempotencyKey()`.
+- **PostgreSQL identifier guard & multi-way catalog race retries (`src/effects/ledger.ts`):** Rejected PostgreSQL reserved keywords in schema/table identifier validation and upgraded `PostgresEffectLedger.ensureSchema()` to retry SQLSTATE `23505` catalog races up to 6 attempts with bounded backoff for 3+ concurrent cold starts.
+- **Transport endpoint validation & probe listener deduplication (`src/transport/cluster-client.ts`, `src/transport/mesh-proxy.ts`):** Validated every `ClusterFailoverClient` endpoint in the constructor (`http:`/`https:` scheme, valid hostname, no embedded credentials or query/fragment) and deduplicated `end`/`close` socket listeners in `probeUpstreamHttp2Health()`.
+- **Release supply-chain & documentation polish (`.github/workflows/release.yml`, `README.md`):** Scoped release workflow permissions strictly to the release job (`permissions: {}` at top level), extracted release notes dynamically from `CHANGELOG.md`, documented `gh attestation verify` and optional `pg` peer installation, added the CodeQL badge, and distinguished deterministic `4xx` (`EffectAdapterError`) from ambiguous `5xx` errors in Usage Example 1.
+
 ## [1.0.4] - 2026-12-28
 
 ### Fixed

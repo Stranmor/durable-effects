@@ -3,6 +3,7 @@
 **Two-phase external effects gateway with lease-guarded readback-first reconciliation, attempt fencing, cronless epoch-fenced scheduler, L4 HTTP/2 failover proxy, and Deterministic Simulation Testing (DST) in TypeScript.**
 
 [![CI](https://github.com/Stranmor/durable-effects/actions/workflows/ci.yml/badge.svg)](https://github.com/Stranmor/durable-effects/actions/workflows/ci.yml)
+[![CodeQL](https://github.com/Stranmor/durable-effects/actions/workflows/codeql.yml/badge.svg)](https://github.com/Stranmor/durable-effects/actions/workflows/codeql.yml)
 [![Release](https://img.shields.io/github/v/release/Stranmor/durable-effects?display_name=tag)](https://github.com/Stranmor/durable-effects/releases)
 [![Runtime: Node 20+ / Bun 1.2+](https://img.shields.io/badge/runtime-Node%2020%2B%20%7C%20Bun%201.2%2B-blue.svg)](package.json)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
@@ -71,14 +72,21 @@ While an active attempt still holds a live lease (`now < leaseExpiresAtIso`), co
 
 ### Install from Release Tarball (Node.js `>= 20` / Bun `>= 1.2`)
 
-Every release publishes a prebuilt ESM + `.d.ts` tarball and `SHA256SUMS` on [GitHub Releases](https://github.com/Stranmor/durable-effects/releases):
+Every release publishes a prebuilt ESM + `.d.ts` tarball, `SHA256SUMS`, and Sigstore/SLSA v1 build provenance attestations on [GitHub Releases](https://github.com/Stranmor/durable-effects/releases):
 
 ```bash
-BASE="https://github.com/Stranmor/durable-effects/releases/download/v1.0.4"
-curl -fsSLO "${BASE}/durable-effects-1.0.4.tgz"
+BASE="https://github.com/Stranmor/durable-effects/releases/download/v1.0.5"
+curl -fsSLO "${BASE}/durable-effects-1.0.5.tgz"
 curl -fsSLO "${BASE}/SHA256SUMS"
 sha256sum -c SHA256SUMS
-npm install ./durable-effects-1.0.4.tgz   # or: bun add ./durable-effects-1.0.4.tgz
+gh attestation verify durable-effects-1.0.5.tgz --repo Stranmor/durable-effects
+gh attestation verify SHA256SUMS --repo Stranmor/durable-effects
+
+# Node.js (add optional peer `pg` if using `wrapPgPool`)
+npm install ./durable-effects-1.0.5.tgz pg
+
+# Bun (built-in `bun` SQL driver works with `wrapBunSql` without `pg`)
+bun add ./durable-effects-1.0.5.tgz
 ```
 
 ### Build & Run from Source
@@ -154,6 +162,7 @@ import {
   PostgresEffectLedger,
   computeCanonicalContentSha256,
   wrapPgPool,
+  type EffectAdapterError,
 } from "durable-effects";
 
 type Channel = "webhook_dispatch" | "wire_payout";
@@ -184,7 +193,16 @@ const gateway = new ExternalEffectsGateway<Channel>({
           },
           body: JSON.stringify(intent.payload),
         });
-        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        if (!res.ok) {
+          const err: EffectAdapterError = new Error(`HTTP ${res.status}`);
+          if (res.status >= 400 && res.status < 500 && res.status !== 408 && res.status !== 429) {
+            // Deterministic 4xx rejection: side effect definitely did not commit remotely.
+            err.definiteNotSent = true;
+            err.terminal = true;
+          }
+          // 5xx, 408, 429, or network errors stay ambiguous so the next attempt runs readback first.
+          throw err;
+        }
         const data = (await res.json()) as { id: string };
         return { externalId: data.id, externalUrl: null };
       },

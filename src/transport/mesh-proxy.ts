@@ -286,8 +286,10 @@ export function probeUpstreamHttp2Health(
 
     try {
       client = http2.connect(`http://${formatAuthorityHost(target.host)}:${target.port}`);
+      let attachedSocket: Socket | null = null;
       const attachSocketClose = (sock: Socket | null | undefined): void => {
-        if (!sock) return;
+        if (!sock || sock === attachedSocket) return;
+        attachedSocket = sock;
         const onPeerClosed = (reason: string): void => {
           // Defer by one tick so buffered HTTP/2 response + END_STREAM frames settle first.
           setImmediate(() => {

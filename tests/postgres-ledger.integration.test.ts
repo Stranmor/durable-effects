@@ -26,6 +26,12 @@ describe("PostgresEffectLedger — SQL contract & live PostgreSQL integration", 
     expect(() => new PostgresEffectLedger(noop, { tableName: "bad-name!", allowInTest: true })).toThrow(
       "Invalid PostgreSQL table identifier",
     );
+    expect(() => new PostgresEffectLedger(noop, { schema: "select", allowInTest: true })).toThrow(
+      "Invalid PostgreSQL schema identifier",
+    );
+    expect(() => new PostgresEffectLedger(noop, { tableName: "order", allowInTest: true })).toThrow(
+      "Invalid PostgreSQL table identifier",
+    );
     const longTableA = `${"a".repeat(50)}_alpha_12345`;
     const longTableB = `${"a".repeat(50)}_bravo_67890`;
     const validA = new PostgresEffectLedger(noop, {
@@ -59,14 +65,14 @@ describe("PostgresEffectLedger — SQL contract & live PostgreSQL integration", 
     expect(createIdxs[0]).not.toBe(createIdxs[1]);
     expect(createIdxs[2]).toBe(createIdxs[0]);
 
-    // Verify ensureSchema retries PG SQLSTATE 23505 on BOTH concurrent CREATE TABLE and CREATE INDEX
+    // Verify ensureSchema retries PG SQLSTATE 23505 across 3+ consecutive catalog races on BOTH CREATE TABLE and CREATE INDEX
     let tableAttempts = 0;
     let indexAttempts = 0;
     const racingSql: SqlExecutor = {
       query: async (sql) => {
         if (sql.includes("CREATE TABLE")) {
           tableAttempts++;
-          if (tableAttempts === 1) {
+          if (tableAttempts <= 3) {
             const err = new Error("duplicate key value violates unique constraint \"pg_type_typname_nsp_index\"");
             (err as { code?: string }).code = "23505";
             throw err;
@@ -74,7 +80,7 @@ describe("PostgresEffectLedger — SQL contract & live PostgreSQL integration", 
         }
         if (sql.includes("CREATE INDEX")) {
           indexAttempts++;
-          if (indexAttempts === 1) {
+          if (indexAttempts <= 3) {
             const err = new Error("duplicate key value violates unique constraint \"pg_class_relname_nsp_index\"");
             (err as { code?: string }).code = "23505";
             throw err;
@@ -89,8 +95,8 @@ describe("PostgresEffectLedger — SQL contract & live PostgreSQL integration", 
       allowInTest: true,
     });
     await raceLedger.ensureSchema();
-    expect(tableAttempts).toBe(2);
-    expect(indexAttempts).toBe(2);
+    expect(tableAttempts).toBe(4);
+    expect(indexAttempts).toBe(4);
   });
 
   test("SQL contract: issues parameterized ON CONFLICT DO NOTHING, lease-guarded CAS, attempt fencing, and confirmed immutability", async () => {

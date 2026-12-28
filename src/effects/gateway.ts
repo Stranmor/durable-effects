@@ -95,7 +95,11 @@ function canonicalJsonInner(value: unknown, seen: WeakSet<object>, depth: number
       return `{"$set":[${items.join(",")}]}`;
     }
     if (Array.isArray(obj)) {
-      return `[${obj.map((v) => canonicalJsonInner(v, seen, depth + 1)).join(",")}]`;
+      const items: string[] = [];
+      for (let i = 0; i < obj.length; i += 1) {
+        items.push(canonicalJsonInner(obj[i], seen, depth + 1));
+      }
+      return `[${items.join(",")}]`;
     }
     const rec = obj as Record<string, unknown>;
     const entries = Object.keys(rec)
@@ -137,9 +141,7 @@ export function computeEffectIdempotencyKey<TChannel extends string = string>(in
   entityId: string;
   contentSha256: string;
 }): string {
-  const canonicalSha = VALID_CONTENT_SHA256.test(input.contentSha256)
-    ? input.contentSha256.toLowerCase()
-    : input.contentSha256;
+  const canonicalSha = normalizeContentSha256(input.contentSha256);
   const digest = createHash("sha256")
     .update(JSON.stringify([input.scope, input.channel, input.entityId, canonicalSha]))
     .digest("hex")

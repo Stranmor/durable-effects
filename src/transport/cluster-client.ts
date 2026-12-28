@@ -177,6 +177,34 @@ function trimTrailingSlashes(input: string): string {
   return end === input.length ? input : input.slice(0, end);
 }
 
+function validateHttpEndpoint(raw: string): string {
+  if (typeof raw !== "string") {
+    throw new Error("Invalid cluster endpoint URL: expected string");
+  }
+  const trimmed = trimTrailingSlashes(raw.trim());
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    throw new Error(`Invalid cluster endpoint URL: "${raw.slice(0, 80)}"`);
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    throw new Error(
+      `Invalid cluster endpoint URL scheme (expected http:// or https://): "${raw.slice(0, 80)}"`,
+    );
+  }
+  if (!parsed.hostname) {
+    throw new Error(`Invalid cluster endpoint URL (missing hostname): "${raw.slice(0, 80)}"`);
+  }
+  if (parsed.username || parsed.password) {
+    throw new Error("Invalid cluster endpoint URL: embedded credentials are not permitted");
+  }
+  if (parsed.search || parsed.hash) {
+    throw new Error(`Invalid cluster endpoint URL (query/fragment not allowed): "${raw.slice(0, 80)}"`);
+  }
+  return trimmed;
+}
+
 export class ClusterFailoverClient {
   readonly endpoints: readonly string[];
   readonly routingStrategy: EndpointRoutingStrategy;
@@ -187,7 +215,7 @@ export class ClusterFailoverClient {
   private rrCursor = 0;
 
   constructor(opts: ClusterFailoverClientOptions) {
-    this.endpoints = opts.endpoints.map((u) => trimTrailingSlashes(u));
+    this.endpoints = opts.endpoints.map((u) => validateHttpEndpoint(u));
     this.routingStrategy = opts.routingStrategy ?? "primary_first";
     this.perEndpointTimeoutMs = clampTimeoutMs(opts.perEndpointTimeoutMs, 5_000);
     const rawMaxBytes = opts.maxResponseBytes ?? 1_048_576;

@@ -254,13 +254,22 @@ describe("ExternalEffectsGateway — PBT, lease concurrency, fencing & fail-clos
       { numRuns: 100 },
     );
 
+    // Sparse arrays MUST serialize holes deterministically as valid JSON (never "[1,,3]")
+    const sparse: unknown[] = [1, , 3]; // eslint-disable-line no-sparse-arrays
+    const sparseSerialized = canonicalJson(sparse);
+    expect(sparseSerialized).toBe('[1,{"$undefined":true},3]');
+    expect(() => JSON.parse(sparseSerialized)).not.toThrow();
+    expect(canonicalJson(new Array(2))).toBe('[{"$undefined":true},{"$undefined":true}]');
+
     // Circular structures fail closed instead of overflowing the call stack
     const cyclic: Record<string, unknown> = { a: 1 };
     cyclic.self = cyclic;
     expect(() => canonicalJson(cyclic)).toThrow("circular");
   });
 
-  test("PBT: computeEffectIdempotencyKey is collision-free even when scope, channel, or entityId contain ':' delimiters", async () => {
+  test("PBT: computeEffectIdempotencyKey is collision-free even when scope, channel, or entityId contain ':' delimiters and fails closed on non-64-hex digests", async () => {
+    const validShaA = "a".repeat(64);
+    const validShaB = "deadbeef".repeat(8);
     await fc.assert(
       fc.property(
         fc.tuple(
@@ -279,13 +288,13 @@ describe("ExternalEffectsGateway — PBT, lease concurrency, fencing & fail-clos
             scope: t1[0],
             channel: t1[1],
             entityId: t1[2],
-            contentSha256: "aaaaaaaaaaaaaaaa",
+            contentSha256: validShaA,
           });
           const k2 = computeEffectIdempotencyKey({
             scope: t2[0],
             channel: t2[1],
             entityId: t2[2],
-            contentSha256: "aaaaaaaaaaaaaaaa",
+            contentSha256: validShaA,
           });
           expect(k1).not.toBe(k2);
         },
@@ -298,15 +307,27 @@ describe("ExternalEffectsGateway — PBT, lease concurrency, fencing & fail-clos
       scope: "org",
       channel: "webhook",
       entityId: "a:1",
-      contentSha256: "deadbeef",
+      contentSha256: validShaB,
     });
     const b = computeEffectIdempotencyKey({
       scope: "org:webhook",
       channel: "a",
       entityId: "1",
-      contentSha256: "deadbeef",
+      contentSha256: validShaB,
     });
     expect(a).not.toBe(b);
+
+    // Non-64-hex contentSha256 fails closed
+    for (const badHash of ["", "deadbeef", "g".repeat(64), `${"a".repeat(63)} `]) {
+      expect(() =>
+        computeEffectIdempotencyKey({
+          scope: "org",
+          channel: "webhook",
+          entityId: "inv-1",
+          contentSha256: badHash,
+        }),
+      ).toThrow("64-character hex SHA-256");
+    }
   });
 
   test("Active lease protection: overlapping Worker B arriving BEFORE Worker A writes remotely backs off cleanly (0 dupes, 0 false holds)", async () => {

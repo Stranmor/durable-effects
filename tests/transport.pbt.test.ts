@@ -563,6 +563,18 @@ describe("Transport — L4 HTTP/2 Mesh Proxy & Multi-Node Failover Client", () =
     expect((postCaught as ClusterSubmitError).definitePreAcceptFailure).toBe(false);
     expect(nodeBCalled).toBe(false);
 
+    // Endpoint URL validation rejects malformed, non-HTTP, credential-bearing, or query/fragment URLs fail-closed
+    for (const badEndpoint of [
+      "not-a-url",
+      "ftp://node-a:8080",
+      "javascript:alert(1)",
+      "http://user:pass@node-a:8080",
+      "https://node-a:8080?x=1",
+      "https://node-a:8080#frag",
+    ]) {
+      expect(() => new ClusterFailoverClient({ endpoints: [badEndpoint] })).toThrow("Invalid cluster endpoint URL");
+    }
+
     expect(orderEndpointsForAttempt(endpoints, "round_robin", 1)).toEqual([
       "http://node-b:8080",
       "http://node-c:8080",

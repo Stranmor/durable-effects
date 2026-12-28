@@ -5,16 +5,17 @@ on:
     tags:
       - 'v*'
 
-permissions:
-  contents: write
-  id-token: write
-  attestations: write
+permissions: {}
 
 jobs:
   release:
     name: Verify, Pack, Attest & Publish Release Tarball
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
     services:
       postgres:
         image: postgres:17-alpine
@@ -92,30 +93,44 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}
+          PKG_VER: ${{ env.PKG_VER }}
+          TARBALL: ${{ env.TARBALL }}
         run: |
           set -euo pipefail
+          CHANGELOG_SECTION="$(node -e '
+            const fs = require("node:fs");
+            const ver = process.env.PKG_VER;
+            const md = fs.readFileSync("CHANGELOG.md", "utf8");
+            const header = "## [" + ver + "]";
+            const start = md.indexOf(header);
+            if (start === -1) process.exit(1);
+            const afterHeader = md.indexOf("\n", start);
+            const next = md.indexOf("\n## [", afterHeader + 1);
+            const body = (next === -1 ? md.slice(afterHeader + 1) : md.slice(afterHeader + 1, next)).trim();
+            process.stdout.write(body + "\n");
+          ')"
           cat > RELEASE_NOTES.md <<EOF
           ## durable-effects ${TAG}
 
-          Two-phase external effects gateway with lease-guarded readback-first reconciliation, attempt fencing, cronless epoch-fenced scheduler, L4 HTTP/2 failover proxy, and deterministic chaos simulation (DST).
+          ${CHANGELOG_SECTION}
 
-          ### Highlights
-          - **Two-phase external effect execution:** pre-I/O \`in_flight_unknown\` persistence via \`INSERT ... ON CONFLICT DO NOTHING\`, active execution leases with \`ctx.renewLease()\`, readback-first recovery on ambiguous outcomes, attempt-fenced CAS transitions, injective canonical SHA-256 payload hashing, and fail-closed \`ambiguous_hold\` with retryable at-least-once \`onAmbiguousHold\`.
-          - **PostgreSQL 17 & in-memory stores:** production \`PostgresEffectLedger\` (\`wrapBunSql\`, \`wrapPgPool\`, database \`clock_timestamp()\` lease & hold timestamps) plus zero-setup \`InMemoryEffectLedger\` for unit tests and deterministic simulation.
-          - **Pure replay-safe workflows:** \`runObligationWorkflow\` (with attempt-scoped quiet-hours reconcile inside \`ctx.runStep\`) and cronless epoch-fenced \`RecurringJob\` (\`custom_task\` journaled inside \`ctx.runStep\`).
-          - **L4 HTTP/2 failover proxy & Deterministic Simulation Testing (DST):** 50 seeds × 30 virtual days with bit-for-bit SHA-256 replay verification and SLSA build provenance attestation.
-
-          ### Install from release tarball
+          ### Verify & Install from Release Tarball
           \`\`\`bash
-          curl -fsSLO \\
-            https://github.com/Stranmor/durable-effects/releases/download/${TAG}/${TARBALL}
-          curl -fsSLO \\
-            https://github.com/Stranmor/durable-effects/releases/download/${TAG}/SHA256SUMS
+          BASE="https://github.com/Stranmor/durable-effects/releases/download/${TAG}"
+          curl -fsSLO "\${BASE}/${TARBALL}"
+          curl -fsSLO "\${BASE}/SHA256SUMS"
           sha256sum -c SHA256SUMS
-          npm install ./${TARBALL}
+          gh attestation verify "${TARBALL}" --repo Stranmor/durable-effects
+          gh attestation verify SHA256SUMS --repo Stranmor/durable-effects
+
+          # Node.js (include optional peer \`pg\` when using \`wrapPgPool\`)
+          npm install ./${TARBALL} pg
+
+          # Bun (uses built-in SQL driver with \`wrapBunSql\`)
+          bun add ./${TARBALL}
           \`\`\`
 
-          See [CHANGELOG.md](https://github.com/Stranmor/durable-effects/blob/${TAG}/CHANGELOG.md) for the full list of changes.
+          Full history: [CHANGELOG.md](https://github.com/Stranmor/durable-effects/blob/${TAG}/CHANGELOG.md).
           EOF
           gh release create "${TAG}" "${TARBALL}" SHA256SUMS \
             --title "durable-effects ${TAG}" \

@@ -424,6 +424,109 @@ function mapPgRow<TChannel extends string>(row: Record<string, unknown>): Effect
 }
 
 const VALID_PG_IDENT = /^[a-z_][a-z0-9_]{0,62}$/;
+const PG_RESERVED_IDENTIFIERS = new Set([
+  "all",
+  "analyse",
+  "analyze",
+  "and",
+  "any",
+  "array",
+  "as",
+  "asc",
+  "asymmetric",
+  "both",
+  "case",
+  "cast",
+  "check",
+  "collate",
+  "column",
+  "constraint",
+  "create",
+  "current_catalog",
+  "current_date",
+  "current_role",
+  "current_time",
+  "current_timestamp",
+  "current_user",
+  "default",
+  "deferrable",
+  "desc",
+  "distinct",
+  "do",
+  "else",
+  "end",
+  "except",
+  "false",
+  "fetch",
+  "for",
+  "foreign",
+  "from",
+  "grant",
+  "group",
+  "having",
+  "in",
+  "initially",
+  "intersect",
+  "into",
+  "lateral",
+  "leading",
+  "limit",
+  "localtime",
+  "localtimestamp",
+  "not",
+  "null",
+  "offset",
+  "on",
+  "only",
+  "or",
+  "order",
+  "placing",
+  "primary",
+  "references",
+  "returning",
+  "select",
+  "session_user",
+  "some",
+  "symmetric",
+  "system_user",
+  "table",
+  "then",
+  "to",
+  "trailing",
+  "true",
+  "union",
+  "unique",
+  "user",
+  "using",
+  "variadic",
+  "when",
+  "where",
+  "window",
+  "with",
+]);
+
+function isValidPgIdentifier(ident: string): boolean {
+  return VALID_PG_IDENT.test(ident) && !PG_RESERVED_IDENTIFIERS.has(ident);
+}
+
+const MAX_DDL_CATALOG_RACE_ATTEMPTS = 6;
+
+async function runDdlWithCatalogRaceRetry(
+  run: () => Promise<unknown>,
+  maxAttempts = MAX_DDL_CATALOG_RACE_ATTEMPTS,
+): Promise<void> {
+  for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+    try {
+      await run();
+      return;
+    } catch (err) {
+      if (!isPgUniqueCatalogRace(err) || attempt === maxAttempts) {
+        throw err;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 15 * attempt));
+    }
+  }
+}
 
 function buildScopeStatusIndexName(tableName: string): string {
   if (tableName.length <= 46) {
@@ -482,10 +585,10 @@ export class PostgresEffectLedger<TChannel extends string = string>
   ) {
     const schema = (opts.schema ?? "public").trim();
     const tableName = (opts.tableName ?? "durable_external_effects").trim();
-    if (!VALID_PG_IDENT.test(schema)) {
+    if (!isValidPgIdentifier(schema)) {
       throw new Error(`Invalid PostgreSQL schema identifier: "${schema}"`);
     }
-    if (!VALID_PG_IDENT.test(tableName)) {
+    if (!isValidPgIdentifier(tableName)) {
       throw new Error(`Invalid PostgreSQL table identifier: "${tableName}"`);
     }
     if (isTestRuntimeEnv()) {
@@ -534,14 +637,9 @@ export class PostgresEffectLedger<TChannel extends string = string>
           updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
         )
       `;
-      try {
-        await this.sql.query(createTableSql);
-      } catch (err) {
-        // PostgreSQL can raise 23505 on pg_type_typname_nsp_index when two processes
-        // execute CREATE TABLE IF NOT EXISTS concurrently on a fresh schema.
-        if (!isPgUniqueCatalogRace(err)) throw err;
-        await this.sql.query(createTableSql);
-      }
+      // PostgreSQL can raise SQLSTATE 23505 on pg_type_typname_nsp_index when multiple
+      // processes execute CREATE TABLE IF NOT EXISTS concurrently on a fresh schema.
+      await runDdlWithCatalogRaceRetry(() => this.sql.query(createTableSql));
       await this.sql.query(`
         ALTER TABLE ${this.qualifiedTable}
         ADD COLUMN IF NOT EXISTS lease_expires_at TIMESTAMPTZ
@@ -552,13 +650,8 @@ export class PostgresEffectLedger<TChannel extends string = string>
         CREATE INDEX IF NOT EXISTS ${idxName}
           ON ${this.qualifiedTable} (scope, status, updated_at DESC)
       `;
-      try {
-        await this.sql.query(createIndexSql);
-      } catch (err) {
-        // Concurrent CREATE INDEX IF NOT EXISTS across processes can raise 23505 on pg_class_relname_nsp_index.
-        if (!isPgUniqueCatalogRace(err)) throw err;
-        await this.sql.query(createIndexSql);
-      }
+      // Concurrent CREATE INDEX IF NOT EXISTS across processes can raise 23505 on pg_class_relname_nsp_index.
+      await runDdlWithCatalogRaceRetry(() => this.sql.query(createIndexSql));
     };
 
     const promise = runDdl().catch((err) => {
