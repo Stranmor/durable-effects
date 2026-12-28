@@ -9,9 +9,14 @@ permissions:
   contents: read
 
 jobs:
-  verify:
+  bun-verify:
+    name: Bun ${{ matrix.bun-version }} (Typecheck, PBT, Chaos, Live PG 17, DST)
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        bun-version: ["1.2.23", "1.5.0"]
     services:
       postgres:
         image: postgres:17-alpine
@@ -28,17 +33,13 @@ jobs:
           --health-retries=10
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
 
-      - uses: oven-sh/setup-bun@v2
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
         with:
-          bun-version: "1.5.0"
-
-      - uses: actions/setup-node@v4
-        with:
-          node-version: "22"
+          bun-version: ${{ matrix.bun-version }}
 
       - name: Install dependencies
         run: bun install --frozen-lockfile
@@ -46,10 +47,7 @@ jobs:
       - name: Strict TypeScript check & ESM build
         run: bun run typecheck && bun run build
 
-      - name: Node.js ESM smoke check (dist/cli.js)
-        run: node dist/cli.js dst --seeds 5 --days 10 --brutal --verify-replay
-
-      - name: Unit, PBT, Chaos & Live PostgreSQL Integration Tests
+      - name: Unit, PBT, Chaos & Live PostgreSQL 17 Integration Tests
         env:
           TEST_DATABASE_URL: postgres://durable_test@127.0.0.1:5432/durable_test_db
         run: bun test
@@ -59,3 +57,131 @@ jobs:
 
       - name: Brutal Chaos DST (1,500 virtual days + bit-for-bit replay)
         run: bun run dst
+
+  node-verify:
+    name: Node.js ${{ matrix.node-version }} (Tarball, 6 Subpath Exports, Live pg Pool)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        node-version: ["20", "22"]
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_USER: durable_test
+          POSTGRES_HOST_AUTH_METHOD: trust
+          POSTGRES_DB: durable_test_db
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U durable_test -d durable_test_db"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version: "1.5.0"
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: ${{ matrix.node-version }}
+
+      - name: Build & pack clean ESM tarball (verify zero dangling .map files)
+        run: |
+          set -euo pipefail
+          bun install --frozen-lockfile
+          bun run typecheck && bun run build
+          TARBALL="$(npm pack --silent)"
+          echo "TARBALL=${PWD}/${TARBALL}" >> "$GITHUB_ENV"
+          if tar -tzf "$TARBALL" | grep -q '\.map$'; then
+            echo "ERROR: tarball contains dangling .map files" >&2
+            tar -tzf "$TARBALL" | grep '\.map$' >&2
+            exit 1
+          fi
+
+      - name: Verify installed tarball, CLI, all 6 ESM subpath exports & live wrapPgPool on Node.js
+        env:
+          TEST_DATABASE_URL: postgres://durable_test@127.0.0.1:5432/durable_test_db
+        run: |
+          set -euo pipefail
+          TMP_DIR="$(mktemp -d)"
+          trap 'rm -rf "$TMP_DIR"' EXIT
+          cd "$TMP_DIR"
+          npm init -y >/dev/null
+          npm install --no-audit --no-fund "$TARBALL" pg >/dev/null
+          npx durable-effects --help >/dev/null
+          npx durable-effects dst --seeds 5 --days 10 --brutal --verify-replay
+          node --input-type=module <<'EOF'
+          import assert from "node:assert/strict";
+          import { Pool } from "pg";
+          import * as rootPkg from "durable-effects";
+          import * as effectsPkg from "durable-effects/effects";
+          import * as workflowsPkg from "durable-effects/workflows";
+          import * as contractsPkg from "durable-effects/contracts";
+          import * as transportPkg from "durable-effects/transport";
+          import * as dstPkg from "durable-effects/dst";
+
+          assert.equal(typeof rootPkg.ExternalEffectsGateway, "function");
+          assert.equal(typeof effectsPkg.PostgresEffectLedger, "function");
+          assert.equal(typeof effectsPkg.wrapPgPool, "function");
+          assert.equal(typeof workflowsPkg.runObligationWorkflow, "function");
+          assert.equal(typeof contractsPkg.createContractRegistry, "function");
+          assert.equal(typeof transportPkg.startMeshProxy, "function");
+          assert.equal(typeof dstPkg.runDeterministicSimulation, "function");
+
+          const pool = new Pool({ connectionString: process.env.TEST_DATABASE_URL });
+          const schema = `node_smoke_${Date.now().toString(36)}`;
+          try {
+            await pool.query(`CREATE SCHEMA ${schema}`);
+            const ledger = new effectsPkg.PostgresEffectLedger(effectsPkg.wrapPgPool(pool), {
+              schema,
+              allowInTest: true,
+            });
+            let calls = 0;
+            const seen = new Map();
+            const gw = new effectsPkg.ExternalEffectsGateway({
+              ledger,
+              adapters: {
+                webhook: {
+                  channel: "webhook",
+                  deliveryClass: "readback_verified",
+                  execute: async (_intent, key) => {
+                    calls++;
+                    seen.set(key, `node_ext_${calls}`);
+                    if (calls === 1) throw new Error("ECONNRESET_after_commit");
+                    return { externalId: `node_ext_${calls}`, externalUrl: null };
+                  },
+                  readback: async (_intent, rec) => {
+                    const id = seen.get(rec.idempotencyKey);
+                    return id ? { found: true, definitive: true, externalId: id } : { found: false, definitive: true };
+                  },
+                },
+              },
+            });
+            const payload = { nodeSmoke: true };
+            const intent = {
+              scope: "node-ci",
+              entityId: "inv-1",
+              channel: "webhook",
+              contentSha256: effectsPkg.computeCanonicalContentSha256(payload),
+              payload,
+            };
+            await assert.rejects(() => gw.execute(intent), effectsPkg.RetryableEffectError);
+            const recovered = await gw.execute(intent);
+            assert.equal(recovered.outcome, "confirmed_via_readback");
+            assert.equal(recovered.externalId, "node_ext_1");
+            assert.equal(calls, 1);
+            console.log(`Node ${process.version}: all 6 subpath exports + live pg Pool verified.`);
+          } finally {
+            await pool.query(`DROP SCHEMA IF EXISTS ${schema} CASCADE`).catch(() => {});
+            await pool.end().catch(() => {});
+          }
+          EOF

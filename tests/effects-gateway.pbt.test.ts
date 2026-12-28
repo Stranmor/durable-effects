@@ -229,6 +229,31 @@ describe("ExternalEffectsGateway — PBT, lease concurrency, fencing & fail-clos
     expect(canonicalJson({ r: /abc/i })).not.toBe(canonicalJson({ r: /xyz/g }));
     expect(canonicalJson({ n: Number.NaN })).not.toBe(canonicalJson({ n: null }));
 
+    // Tagged JS built-ins MUST NEVER collide with plain JSON objects carrying $-prefixed keys
+    expect(canonicalJson({ createdAt: new Date("2026-01-01T00:00:00.000Z") })).not.toBe(
+      canonicalJson({ createdAt: { $date: "2026-01-01T00:00:00.000Z" } }),
+    );
+    expect(canonicalJson({ amount: 123n })).not.toBe(canonicalJson({ amount: { $bigint: "123" } }));
+    expect(canonicalJson({ u: undefined })).not.toBe(canonicalJson({ u: { $undefined: true } }));
+    expect(canonicalJson({ n: Number.NaN })).not.toBe(canonicalJson({ n: { $number: "NaN" } }));
+    expect(canonicalJson({ r: /abc/i })).not.toBe(canonicalJson({ r: { $flags: "i", $regexp: "abc" } }));
+    expect(canonicalJson({ b: new Uint8Array([1, 2, 3]) })).not.toBe(
+      canonicalJson({ b: { $bytes: Buffer.from([1, 2, 3]).toString("base64") } }),
+    );
+    expect(canonicalJson({ m: new Map([["a", 1]]) })).not.toBe(canonicalJson({ m: { $map: [["a", 1]] } }));
+    expect(canonicalJson({ s: new Set([1]) })).not.toBe(canonicalJson({ s: { $set: [1] } }));
+    expect(canonicalJson({ $date: "x" })).not.toBe(canonicalJson({ $$date: "x" }));
+
+    // PBT: arbitrary $-prefixed keys remain injective across single vs double $ prefixes
+    await fc.assert(
+      fc.property(fc.string({ minLength: 1, maxLength: 12 }), fc.string({ maxLength: 16 }), (suffix, val) => {
+        const k1 = `$${suffix}`;
+        const k2 = `$$${suffix}`;
+        expect(canonicalJson({ [k1]: val })).not.toBe(canonicalJson({ [k2]: val }));
+      }),
+      { numRuns: 100 },
+    );
+
     // Circular structures fail closed instead of overflowing the call stack
     const cyclic: Record<string, unknown> = { a: 1 };
     cyclic.self = cyclic;
@@ -615,6 +640,21 @@ describe("ExternalEffectsGateway — PBT, lease concurrency, fencing & fail-clos
       },
     });
 
+    const hashA = "a".repeat(64);
+    const hashB = "b".repeat(64);
+
+    // Invalid contentSha256 format fails closed before touching ledger or adapter
+    await expect(
+      gateway.execute({
+        scope: "acme",
+        entityId: "order:bad-hash",
+        channel: "webhook",
+        contentSha256: "not-even-a-hash",
+        payload: {},
+      }),
+    ).rejects.toThrow("64-character hex SHA-256");
+    expect(writes).toBe(0);
+
     // Attempting to downgrade an at_most_once_strict adapter via intent.deliveryClass fails closed!
     await expect(
       gateway.execute({
@@ -622,7 +662,7 @@ describe("ExternalEffectsGateway — PBT, lease concurrency, fencing & fail-clos
         entityId: "payout:downgrade",
         channel: "payout",
         deliveryClass: "idempotent_native",
-        contentSha256: "aaaaaaaaaaaaaaaa",
+        contentSha256: hashA,
         payload: {},
       }),
     ).rejects.toThrow("Fail-closed");
@@ -632,7 +672,7 @@ describe("ExternalEffectsGateway — PBT, lease concurrency, fencing & fail-clos
       scope: "acme",
       channel: "webhook",
       entityId: "order:101",
-      contentSha256: "aaaaaaaaaaaaaaaa",
+      contentSha256: hashA,
     });
 
     const res = await gateway.execute({
@@ -640,7 +680,7 @@ describe("ExternalEffectsGateway — PBT, lease concurrency, fencing & fail-clos
       scope: "acme",
       entityId: "order:101",
       channel: "webhook",
-      contentSha256: "aaaaaaaaaaaaaaaa",
+      contentSha256: hashA,
       payload: { text: "v1" },
     });
     expect(res.outcome).toBe("confirmed_fresh");
@@ -652,7 +692,7 @@ describe("ExternalEffectsGateway — PBT, lease concurrency, fencing & fail-clos
         scope: "acme",
         entityId: "order:101",
         channel: "webhook",
-        contentSha256: "bbbbbbbbbbbbbbbb",
+        contentSha256: hashB,
         payload: { text: "tampered_v2" },
       }),
     ).rejects.toThrow("Fail-closed");
@@ -902,5 +942,96 @@ describe("ExternalEffectsGateway — PBT, lease concurrency, fencing & fail-clos
     });
     expect(rbRes.outcome).toBe("confirmed_via_readback");
     expect(rbRes.externalId).toBe("wh_rb_meta_1");
+  });
+
+  test("Slow readback recomputes fresh attempt lease AFTER readback completes & markHoldNotified failure wraps in RetryableEffectError", async () => {
+    let nowMs = Date.UTC(2026, 5, 1, 15, 0, 0);
+    const baseLedger = new InMemoryEffectLedger<TestChannel>();
+    let observedBeginLeaseMs = 0;
+    let failMarkHoldNotified = false;
+
+    const ledgerProxy: EffectLedgerStore<TestChannel> = {
+      get: (k) => baseLedger.get(k),
+      beginAttempt: async (i) => {
+        if (i.allowInFlightTakeover && i.leaseExpiresAtIso) {
+          observedBeginLeaseMs = Date.parse(i.leaseExpiresAtIso);
+        }
+        return baseLedger.beginAttempt(i);
+      },
+      markConfirmed: (i) => baseLedger.markConfirmed(i),
+      markAmbiguousHold: (i) => baseLedger.markAmbiguousHold(i),
+      markFailed: (i) => baseLedger.markFailed(i),
+      renewAttemptLease: (i) => baseLedger.renewAttemptLease(i),
+      releaseAttemptLease: (i) => baseLedger.releaseAttemptLease(i),
+      recordReadbackCheck: (i) => baseLedger.recordReadbackCheck(i),
+      markHoldNotified: async (i) => {
+        if (failMarkHoldNotified) throw new Error("pg_connection_reset_on_hold_notified");
+        return baseLedger.markHoldNotified(i);
+      },
+    };
+
+    const gateway = new ExternalEffectsGateway<TestChannel>({
+      ledger: ledgerProxy,
+      leaseDurationMs: 30_000,
+      now: () => new Date(nowMs),
+      onAmbiguousHold: async () => {},
+      adapters: {
+        webhook: {
+          channel: "webhook",
+          deliveryClass: "readback_verified",
+          execute: async () => ({ externalId: "wh_after_slow_rb", externalUrl: null }),
+          readback: async () => {
+            // Simulate a 28s slow readback on a 30s lease!
+            nowMs += 28_000;
+            return { found: false, definitive: true };
+          },
+        },
+        payout: {
+          channel: "payout",
+          deliveryClass: "at_most_once_strict",
+          execute: async () => {
+            throw new Error("ambiguous_drop");
+          },
+        },
+      },
+    });
+
+    const p1 = { order: "slow-rb-lease" };
+    const h1 = computeCanonicalContentSha256(p1);
+    const k1 = computeEffectIdempotencyKey({ scope: "acme", channel: "webhook", entityId: "slow-rb-lease", contentSha256: h1 });
+    await baseLedger.beginAttempt({
+      idempotencyKey: k1,
+      scope: "acme",
+      entityId: "slow-rb-lease",
+      channel: "webhook",
+      deliveryClass: "readback_verified",
+      contentSha256: h1,
+      nowIso: new Date(nowMs - 60_000).toISOString(),
+      leaseExpiresAtIso: new Date(nowMs - 30_000).toISOString(),
+    });
+
+    const res = await gateway.execute({
+      scope: "acme",
+      entityId: "slow-rb-lease",
+      channel: "webhook",
+      contentSha256: h1,
+      payload: p1,
+    });
+    expect(res.outcome).toBe("confirmed_fresh");
+    // Lease MUST be anchored at post-readback t0 + 28s + 30s = t0 + 58s (full 30s budget!)
+    expect(observedBeginLeaseMs).toBe(Date.UTC(2026, 5, 1, 15, 0, 58));
+
+    // markHoldNotified ledger failure MUST throw RetryableEffectError (consistent with Phase 2b markConfirmed)
+    failMarkHoldNotified = true;
+    const p2 = { payout: "hold-notified-err" };
+    await expect(
+      gateway.execute({
+        scope: "acme",
+        entityId: "hold-notified-err",
+        channel: "payout",
+        contentSha256: computeCanonicalContentSha256(p2),
+        payload: p2,
+      }),
+    ).rejects.toBeInstanceOf(RetryableEffectError);
   });
 });

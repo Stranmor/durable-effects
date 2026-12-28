@@ -68,14 +68,14 @@ describe("Transport — L4 HTTP/2 Mesh Proxy & Multi-Node Failover Client", () =
             } else if (st === "failed_expired") {
               healthMap.set(u.label, {
                 label: u.label,
-                ok: null,
-                probeKind: "unprobed",
+                ok: false,
+                probeKind: "dial_failure",
                 latencyMs: null,
                 workerHost: null,
-                lastError: null,
+                lastError: "ECONNREFUSED",
                 lastCheckedAtMs: nowMs - cooldownMs - 100,
                 failedAtMs: nowMs - cooldownMs - 50,
-                consecutiveProbeFailures: 0,
+                consecutiveProbeFailures: 1,
               });
             }
           });
@@ -87,8 +87,10 @@ describe("Transport — L4 HTTP/2 Mesh Proxy & Multi-Node Failover Client", () =
           const tierOf = (label: string): number => {
             const st = healthMap.get(label);
             if (!st) return 1;
-            const inCool = st.failedAtMs !== null && nowMs - st.failedAtMs < cooldownMs;
-            if (inCool || st.ok === false) return 2;
+            const hasFailedAt = st.failedAtMs !== null && Number.isFinite(st.failedAtMs);
+            const inCool = hasFailedAt && nowMs >= st.failedAtMs! && nowMs - st.failedAtMs! < cooldownMs;
+            const expired = hasFailedAt && nowMs >= st.failedAtMs! && nowMs - st.failedAtMs! >= cooldownMs;
+            if (inCool || (st.ok === false && !expired)) return 2;
             if (st.ok === true) return 0;
             return 1;
           };
@@ -99,6 +101,66 @@ describe("Transport — L4 HTTP/2 Mesh Proxy & Multi-Node Failover Client", () =
       ),
       { numRuns: 150 },
     );
+
+    // Explicit check: expired-cooldown failed upstream (tier 1) ranks ahead of active-cooldown failed upstream (tier 2)
+    const u1: UpstreamTarget = { host: "127.0.0.1", port: 31001, label: "active-fail" };
+    const u2: UpstreamTarget = { host: "127.0.0.1", port: 31002, label: "expired-fail" };
+    const m = new Map<string, UpstreamHealthState>([
+      [
+        u1.label,
+        {
+          label: u1.label,
+          ok: false,
+          probeKind: "dial_failure",
+          latencyMs: null,
+          workerHost: null,
+          lastError: "ECONNREFUSED",
+          lastCheckedAtMs: 9_500,
+          failedAtMs: 9_500,
+          consecutiveProbeFailures: 1,
+        },
+      ],
+      [
+        u2.label,
+        {
+          label: u2.label,
+          ok: false,
+          probeKind: "dial_failure",
+          latencyMs: null,
+          workerHost: null,
+          lastError: "ECONNREFUSED",
+          lastCheckedAtMs: 2_000,
+          failedAtMs: 2_000,
+          consecutiveProbeFailures: 1,
+        },
+      ],
+    ]);
+    const ordered = rankUpstreamsForDial([u1, u2], m, 10_000, 5_000);
+    expect(ordered.map((u) => u.label)).toEqual(["expired-fail", "active-fail"]);
+  });
+
+  test("probeUpstreamHttp2Health settles immediately on clean premature TCP close instead of hanging until timeoutMs", async () => {
+    const sockets = new Set<Socket>();
+    const server = createTcpServer((sock) => {
+      sockets.add(sock);
+      sock.once("close", () => sockets.delete(sock));
+      sock.end();
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
+    const port = (server.address() as { port: number }).port;
+    try {
+      const started = Date.now();
+      const res = await probeUpstreamHttp2Health(
+        { host: "127.0.0.1", port, label: `127.0.0.1:${port}` },
+        5_000,
+      );
+      const elapsed = Date.now() - started;
+      expect(res.ok).toBe(false);
+      expect(elapsed).toBeLessThan(1_500);
+    } finally {
+      for (const s of sockets) s.destroy();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
   });
 
   test("PBT: mergeProbeResult protects fresh dial failure and fresh healthy state symmetrically against stale probes", async () => {

@@ -1,0 +1,122 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+  id-token: write
+  attestations: write
+
+jobs:
+  release:
+    name: Verify, Pack, Attest & Publish Release Tarball
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_USER: durable_test
+          POSTGRES_HOST_AUTH_METHOD: trust
+          POSTGRES_DB: durable_test_db
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U durable_test -d durable_test_db"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version: "1.5.0"
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "22"
+
+      - name: Verify tag matches package.json version
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          PKG_VER="$(node -p "require('./package.json').version")"
+          if [ "$TAG" != "v${PKG_VER}" ]; then
+            echo "ERROR: tag $TAG does not match package.json version v${PKG_VER}" >&2
+            exit 1
+          fi
+          echo "PKG_VER=${PKG_VER}" >> "$GITHUB_ENV"
+
+      - name: Install, typecheck, build, test & DST
+        env:
+          TEST_DATABASE_URL: postgres://durable_test@127.0.0.1:5432/durable_test_db
+        run: |
+          set -euo pipefail
+          bun install --frozen-lockfile
+          bun run typecheck && bun run build
+          bun test
+          bun run demo
+          bun run dst
+
+      - name: Pack tarball, verify clean contents & generate SHA256SUMS
+        run: |
+          set -euo pipefail
+          TARBALL="$(npm pack --silent)"
+          echo "TARBALL=${TARBALL}" >> "$GITHUB_ENV"
+          if tar -tzf "$TARBALL" | grep -q '\.map$'; then
+            echo "ERROR: tarball contains dangling .map files" >&2
+            exit 1
+          fi
+          TMP_DIR="$(mktemp -d)"
+          trap 'rm -rf "$TMP_DIR"' EXIT
+          (cd "$TMP_DIR" && npm init -y >/dev/null && npm install --no-audit --no-fund "${GITHUB_WORKSPACE}/${TARBALL}" >/dev/null && npx durable-effects --help >/dev/null)
+          sha256sum "$TARBALL" > SHA256SUMS
+          cat SHA256SUMS
+
+      - name: Generate SLSA Build Provenance Attestation
+        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2
+        with:
+          subject-path: |
+            ${{ env.TARBALL }}
+            SHA256SUMS
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          cat > RELEASE_NOTES.md <<EOF
+          ## durable-effects ${TAG}
+
+          Two-phase external effects gateway with lease-guarded readback-first reconciliation, attempt fencing, cronless epoch-fenced scheduler, L4 HTTP/2 failover proxy, and deterministic chaos simulation (DST).
+
+          ### Highlights
+          - **Two-phase external effect execution:** pre-I/O \`in_flight_unknown\` persistence via \`INSERT ... ON CONFLICT DO NOTHING\`, active execution leases with \`ctx.renewLease()\`, readback-first recovery on ambiguous outcomes, attempt-fenced CAS transitions, injective canonical SHA-256 payload hashing, and fail-closed \`ambiguous_hold\` with retryable at-least-once \`onAmbiguousHold\`.
+          - **PostgreSQL 17 & in-memory stores:** production \`PostgresEffectLedger\` (\`wrapBunSql\`, \`wrapPgPool\`, database \`clock_timestamp()\` lease & hold timestamps) plus zero-setup \`InMemoryEffectLedger\` for unit tests and deterministic simulation.
+          - **Pure replay-safe workflows:** \`runObligationWorkflow\` (with attempt-scoped quiet-hours reconcile inside \`ctx.runStep\`) and cronless epoch-fenced \`RecurringJob\` (\`custom_task\` journaled inside \`ctx.runStep\`).
+          - **L4 HTTP/2 failover proxy & Deterministic Simulation Testing (DST):** 50 seeds × 30 virtual days with bit-for-bit SHA-256 replay verification and SLSA build provenance attestation.
+
+          ### Install from release tarball
+          \`\`\`bash
+          curl -fsSLO \\
+            https://github.com/Stranmor/durable-effects/releases/download/${TAG}/${TARBALL}
+          curl -fsSLO \\
+            https://github.com/Stranmor/durable-effects/releases/download/${TAG}/SHA256SUMS
+          sha256sum -c SHA256SUMS
+          npm install ./${TARBALL}
+          \`\`\`
+
+          See [CHANGELOG.md](https://github.com/Stranmor/durable-effects/blob/${TAG}/CHANGELOG.md) for the full list of changes.
+          EOF
+          gh release create "${TAG}" "${TARBALL}" SHA256SUMS \
+            --title "durable-effects ${TAG}" \
+            --notes-file RELEASE_NOTES.md

@@ -1,0 +1,26 @@
+name: Bug report
+description: Report a defect, invariant violation, or replay mismatch in durable-effects
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened?
+      description: Concise description of the observed vs expected behavior.
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Minimal reproduction (or DST seed)
+      description: Steps, minimal code snippet, or exact `durable-effects dst --seed ...` command.
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: Runtime & PostgreSQL version
+      placeholder: "e.g., Node.js 22.14 / Bun 1.5.0, PostgreSQL 17.2"
+    validations:
+      required: true

@@ -319,37 +319,40 @@ export async function runObligationWorkflow<TChannel extends string = string>(
           contentSha256: input.contentSha256,
           payload: leg.payload,
         };
-        const existingRec = await gateway.inspectEffect(legIntent);
-        if (
-          existingRec !== null &&
-          (existingRec.status === "in_flight_unknown" ||
-            existingRec.status === "ambiguous_hold" ||
-            existingRec.status === "confirmed" ||
-            existingRec.status === "failed_terminal")
-        ) {
-          const reconciled = await ctx.runStep<EffectExecutionOutcome<TChannel> | null>(
-            `leg:${leg.legId}:reconcile`,
-            async () => gateway.reconcileExisting(legIntent),
-          );
-          if (reconciled !== null) {
-            updatedLegs[leg.legId] = {
-              legId: leg.legId,
-              channel: leg.channel,
-              outcome: reconciled.outcome,
-              externalId: reconciled.externalId,
-              externalUrl: reconciled.externalUrl,
-              alreadyExecuted: reconciled.alreadyExecuted,
-              requiresRepair: reconciled.requiresRepair,
-              error: reconciled.error,
-            };
-            state = {
-              ...state,
-              legs: { ...updatedLegs },
-              updatedAtIso: new Date(await ctx.nowMs()).toISOString(),
-            };
-            await ctx.setState(STATE_KEY, state);
-            continue;
-          }
+        const reconciled = await ctx.runStep<EffectExecutionOutcome<TChannel> | null>(
+          `leg:${leg.legId}:reconcile:a${state.attempts}`,
+          async () => {
+            const existingRec = await gateway.inspectEffect(legIntent);
+            if (
+              existingRec === null ||
+              (existingRec.status !== "in_flight_unknown" &&
+                existingRec.status !== "ambiguous_hold" &&
+                existingRec.status !== "confirmed" &&
+                existingRec.status !== "failed_terminal")
+            ) {
+              return null;
+            }
+            return gateway.reconcileExisting(legIntent);
+          },
+        );
+        if (reconciled !== null) {
+          updatedLegs[leg.legId] = {
+            legId: leg.legId,
+            channel: leg.channel,
+            outcome: reconciled.outcome,
+            externalId: reconciled.externalId,
+            externalUrl: reconciled.externalUrl,
+            alreadyExecuted: reconciled.alreadyExecuted,
+            requiresRepair: reconciled.requiresRepair,
+            error: reconciled.error,
+          };
+          state = {
+            ...state,
+            legs: { ...updatedLegs },
+            updatedAtIso: new Date(await ctx.nowMs()).toISOString(),
+          };
+          await ctx.setState(STATE_KEY, state);
+          continue;
         }
         const suspended = await deferIfInQuietHours(true);
         if (suspended) return state;

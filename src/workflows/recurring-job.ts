@@ -358,24 +358,27 @@ async function executeRecurringAction<TChannel extends string>(
     if (!ctx.executeTask) {
       throw new Error(`Fail-closed: executeTask hook missing for job '${existing.jobId}'`);
     }
-    const startedAtMs = await ctx.nowMs();
-    let result: RecurringTaskRunResult;
-    try {
-      result = await ctx.executeTask({
-        jobId: existing.jobId,
-        taskName,
-        scope: existing.scope,
-        windowKey,
-        payload: existing.payload,
-      });
-    } catch (taskErr) {
-      const finishedAtMs = await ctx.nowMs();
-      result = {
-        ok: false,
-        durationMs: Math.max(0, finishedAtMs - startedAtMs),
-        error: (taskErr instanceof Error ? taskErr.message : String(taskErr)).slice(0, 320),
-      };
-    }
+    const result = await ctx.runStep<RecurringTaskRunResult>(
+      `recurring_task:${windowKey}`,
+      async () => {
+        const startedAtMs = Date.now();
+        try {
+          return await ctx.executeTask!({
+            jobId: existing.jobId,
+            taskName,
+            scope: existing.scope,
+            windowKey,
+            payload: existing.payload,
+          });
+        } catch (taskErr) {
+          return {
+            ok: false,
+            durationMs: Math.max(0, Date.now() - startedAtMs),
+            error: (taskErr instanceof Error ? taskErr.message : String(taskErr)).slice(0, 320),
+          };
+        }
+      },
+    );
     const telemetry = await syncTelemetryAndAlerts(ctx, existing, taskName, result);
 
     return {

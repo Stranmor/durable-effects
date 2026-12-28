@@ -26,6 +26,22 @@ export class RetryableEffectError extends Error {
 }
 
 const MAX_CANONICAL_DEPTH = 64;
+const VALID_CONTENT_SHA256 = /^[0-9a-f]{64}$/i;
+
+function assertValidContentSha256(contentSha256: string): void {
+  if (typeof contentSha256 !== "string" || !VALID_CONTENT_SHA256.test(contentSha256)) {
+    throw new Error(
+      `Fail-closed: contentSha256 must be a 64-character hex SHA-256 digest, got "${String(contentSha256).slice(0, 80)}"`,
+    );
+  }
+}
+
+function escapeCanonicalObjectKey(key: string): string {
+  // Built-in tags always use single-leading-$ keys (`$date`, `$bigint`, `$map`, etc.).
+  // Doubling the leading `$` on any plain-object key starting with `$` is injective
+  // and makes plain JSON objects mathematically disjoint from tagged JS built-ins.
+  return key.startsWith("$") ? `$${key}` : key;
+}
 
 function canonicalJsonInner(value: unknown, seen: WeakSet<object>, depth: number): string {
   if (depth > MAX_CANONICAL_DEPTH) {
@@ -81,12 +97,13 @@ function canonicalJsonInner(value: unknown, seen: WeakSet<object>, depth: number
       return `[${obj.map((v) => canonicalJsonInner(v, seen, depth + 1)).join(",")}]`;
     }
     const rec = obj as Record<string, unknown>;
-    const keys = Object.keys(rec).sort();
+    const entries = Object.keys(rec)
+      .filter((k) => rec[k] !== undefined) // Standard JSON semantics: `{ a: undefined }` !== `{ a: null }`
+      .map((k) => [escapeCanonicalObjectKey(k), k] as const)
+      .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
     const parts: string[] = [];
-    for (const k of keys) {
-      const v = rec[k];
-      if (v === undefined) continue; // Standard JSON semantics: `{ a: undefined }` !== `{ a: null }`
-      parts.push(`${JSON.stringify(k)}:${canonicalJsonInner(v, seen, depth + 1)}`);
+    for (const [escapedKey, origKey] of entries) {
+      parts.push(`${JSON.stringify(escapedKey)}:${canonicalJsonInner(rec[origKey], seen, depth + 1)}`);
     }
     return `{${parts.join(",")}}`;
   } finally {
@@ -197,6 +214,7 @@ export class ExternalEffectsGateway<TChannel extends string = string> {
   async inspectEffect(
     intent: Pick<EffectIntent<TChannel>, "scope" | "entityId" | "channel" | "contentSha256" | "idempotencyKey">,
   ): Promise<EffectLedgerRecord<TChannel> | null> {
+    assertValidContentSha256(intent.contentSha256);
     const idempotencyKey =
       intent.idempotencyKey?.trim() ||
       computeEffectIdempotencyKey({
@@ -236,6 +254,7 @@ export class ExternalEffectsGateway<TChannel extends string = string> {
     if (!adapter) {
       throw new Error(`No external effect adapter registered for channel "${intent.channel}"`);
     }
+    assertValidContentSha256(intent.contentSha256);
     if (intent.deliveryClass !== undefined && intent.deliveryClass !== adapter.deliveryClass) {
       throw new Error(
         `Fail-closed: intent deliveryClass "${intent.deliveryClass}" does not match adapter deliveryClass "${adapter.deliveryClass}" for channel "${intent.channel}"`,
@@ -250,10 +269,9 @@ export class ExternalEffectsGateway<TChannel extends string = string> {
         entityId: intent.entityId,
         contentSha256: intent.contentSha256,
       });
-    const nowDate = this.nowFn();
-    const nowMs = nowDate.getTime();
-    const nowIso = nowDate.toISOString();
-    const leaseExpiresAtIso = new Date(nowMs + this.leaseDurationMs).toISOString();
+    const checkNowDate = this.nowFn();
+    const checkNowMs = checkNowDate.getTime();
+    const checkNowIso = checkNowDate.toISOString();
     let allowInFlightTakeover = false;
     let expectedAttemptCount: number | undefined;
 
@@ -304,13 +322,14 @@ export class ExternalEffectsGateway<TChannel extends string = string> {
       if (existing.status === "ambiguous_hold") {
         // If adapter supports readback and proves the effect actually landed, heal the hold cleanly.
         if (adapter.readback) {
-          const rb = await this.safeReadback(adapter, intent, existing, nowIso);
+          const rb = await this.safeReadback(adapter, intent, existing, checkNowIso);
           if (rb.found) {
+            const postRbIso = this.nowFn().toISOString();
             const confirmed = await this.ledger.markConfirmed({
               idempotencyKey,
               externalId: rb.externalId ?? null,
               externalUrl: rb.externalUrl ?? null,
-              nowIso,
+              nowIso: postRbIso,
               readbackVerified: true,
               meta: {
                 ...(rb.meta ?? {}),
@@ -340,7 +359,7 @@ export class ExternalEffectsGateway<TChannel extends string = string> {
           }
         }
         const holdErr = existing.lastError ?? "ambiguous_in_flight_hold";
-        await this.ensureHoldNotified(existing, intent, holdErr, nowIso);
+        await this.ensureHoldNotified(existing, intent, holdErr, this.nowFn().toISOString());
         return {
           outcome: "ambiguous_hold",
           idempotencyKey,
@@ -358,7 +377,7 @@ export class ExternalEffectsGateway<TChannel extends string = string> {
       if (existing.status === "in_flight_unknown") {
         // Active lease guard: another worker is STILL actively executing this attempt.
         // Back off cleanly instead of racing into a duplicate write or false ambiguous_hold!
-        if (isActiveInFlightLease(existing, nowMs)) {
+        if (isActiveInFlightLease(existing, checkNowMs)) {
           throw new RetryableEffectError(
             `Active in-flight lease held until ${existing.leaseExpiresAtIso} for ${intent.channel} (${idempotencyKey}, attempt=${existing.attemptCount})`,
             { ambiguous: true },
@@ -368,13 +387,14 @@ export class ExternalEffectsGateway<TChannel extends string = string> {
         // Lease expired or released: resolve remote state before any retry.
         if (deliveryClass === "at_most_once_strict") {
           if (adapter.readback) {
-            const rb = await this.safeReadback(adapter, intent, existing, nowIso);
+            const rb = await this.safeReadback(adapter, intent, existing, checkNowIso);
             if (rb.found) {
+              const postRbIso = this.nowFn().toISOString();
               const confirmed = await this.ledger.markConfirmed({
                 idempotencyKey,
                 externalId: rb.externalId ?? null,
                 externalUrl: rb.externalUrl ?? null,
-                nowIso,
+                nowIso: postRbIso,
                 readbackVerified: true,
                 meta: { readback_detail: rb.detail ?? null },
               });
@@ -399,13 +419,14 @@ export class ExternalEffectsGateway<TChannel extends string = string> {
               };
             }
           }
+          const postCheckIso = this.nowFn().toISOString();
           const holdErr =
             existing.lastError ||
             `interrupted_at_most_once_strict:${intent.channel}:attempt_${existing.attemptCount}`;
           const held = await this.ledger.markAmbiguousHold({
             idempotencyKey,
             error: holdErr,
-            nowIso,
+            nowIso: postCheckIso,
             expectedAttemptCount: existing.attemptCount,
             meta: { held_on_retry_of_in_flight_unknown: true },
           });
@@ -425,7 +446,7 @@ export class ExternalEffectsGateway<TChannel extends string = string> {
             };
           }
           if (held.status === "ambiguous_hold") {
-            await this.ensureHoldNotified(held, intent, held.lastError ?? holdErr, nowIso);
+            await this.ensureHoldNotified(held, intent, held.lastError ?? holdErr, this.nowFn().toISOString());
             return {
               outcome: "ambiguous_hold",
               idempotencyKey,
@@ -447,15 +468,16 @@ export class ExternalEffectsGateway<TChannel extends string = string> {
 
         if (deliveryClass === "readback_verified") {
           if (!adapter.readback) {
+            const holdNowIso = this.nowFn().toISOString();
             const holdErr = `readback_verified_missing_readback_handler:${intent.channel}`;
             const held = await this.ledger.markAmbiguousHold({
               idempotencyKey,
               error: holdErr,
-              nowIso,
+              nowIso: holdNowIso,
               expectedAttemptCount: existing.attemptCount,
             });
             if (held.status === "ambiguous_hold") {
-              await this.ensureHoldNotified(held, intent, held.lastError ?? holdErr, nowIso);
+              await this.ensureHoldNotified(held, intent, held.lastError ?? holdErr, this.nowFn().toISOString());
               return {
                 outcome: "ambiguous_hold",
                 idempotencyKey,
@@ -475,13 +497,14 @@ export class ExternalEffectsGateway<TChannel extends string = string> {
             );
           }
 
-          const rb = await this.safeReadback(adapter, intent, existing, nowIso);
+          const rb = await this.safeReadback(adapter, intent, existing, checkNowIso);
           if (rb.found) {
+            const postRbIso = this.nowFn().toISOString();
             const confirmed = await this.ledger.markConfirmed({
               idempotencyKey,
               externalId: rb.externalId ?? null,
               externalUrl: rb.externalUrl ?? null,
-              nowIso,
+              nowIso: postRbIso,
               readbackVerified: true,
               meta: { ...(rb.meta ?? {}), readback_detail: rb.detail ?? null },
             });
@@ -516,13 +539,14 @@ export class ExternalEffectsGateway<TChannel extends string = string> {
           expectedAttemptCount = existing.attemptCount;
         } else if (deliveryClass === "idempotent_native") {
           if (adapter.readback) {
-            const rb = await this.safeReadback(adapter, intent, existing, nowIso);
+            const rb = await this.safeReadback(adapter, intent, existing, checkNowIso);
             if (rb.found) {
+              const postRbIso = this.nowFn().toISOString();
               const confirmed = await this.ledger.markConfirmed({
                 idempotencyKey,
                 externalId: rb.externalId ?? null,
                 externalUrl: rb.externalUrl ?? null,
-                nowIso,
+                nowIso: postRbIso,
                 readbackVerified: true,
                 meta: { ...(rb.meta ?? {}), readback_detail: rb.detail ?? null },
               });
@@ -558,6 +582,13 @@ export class ExternalEffectsGateway<TChannel extends string = string> {
       return null;
     }
 
+    // Recompute attempt lease timestamps AFTER any readback I/O so slow readbacks never
+    // shrink the fresh attempt's lease budget.
+    const attemptNowDate = this.nowFn();
+    const attemptNowMs = attemptNowDate.getTime();
+    const attemptNowIso = attemptNowDate.toISOString();
+    const attemptLeaseExpiresAtIso = new Date(attemptNowMs + this.leaseDurationMs).toISOString();
+
     // Phase 1: Durably acquire exclusive `in_flight_unknown` lease BEFORE issuing the external call.
     const begin = await this.ledger.beginAttempt({
       idempotencyKey,
@@ -566,9 +597,9 @@ export class ExternalEffectsGateway<TChannel extends string = string> {
       channel: intent.channel,
       deliveryClass,
       contentSha256: intent.contentSha256,
-      nowIso,
+      nowIso: attemptNowIso,
       leaseDurationMs: this.leaseDurationMs,
-      leaseExpiresAtIso,
+      leaseExpiresAtIso: attemptLeaseExpiresAtIso,
       allowInFlightTakeover,
       expectedAttemptCount,
     });
@@ -605,7 +636,7 @@ export class ExternalEffectsGateway<TChannel extends string = string> {
       }
       if (latest.status === "ambiguous_hold") {
         const holdErr = latest.lastError ?? "ambiguous_in_flight_hold";
-        await this.ensureHoldNotified(latest, intent, holdErr, nowIso);
+        await this.ensureHoldNotified(latest, intent, holdErr, this.nowFn().toISOString());
         return {
           outcome: "ambiguous_hold",
           idempotencyKey,
@@ -822,7 +853,15 @@ export class ExternalEffectsGateway<TChannel extends string = string> {
         { ambiguous: true },
       );
     }
-    await this.ledger.markHoldNotified?.({ idempotencyKey: record.idempotencyKey, nowIso });
+    try {
+      await this.ledger.markHoldNotified?.({ idempotencyKey: record.idempotencyKey, nowIso });
+    } catch (ledgerErr) {
+      const msg = (ledgerErr instanceof Error ? ledgerErr.message : String(ledgerErr)).slice(0, 240);
+      throw new RetryableEffectError(
+        `onAmbiguousHold succeeded for ${record.idempotencyKey}, but ledger.markHoldNotified failed: ${msg}`,
+        { ambiguous: true },
+      );
+    }
   }
 
   private async safeReadback(

@@ -1,0 +1,19 @@
+name: Feature request
+description: Propose a new invariant, adapter helper, or workflow capability
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem statement
+      description: What failure mode or distributed-systems gap does this solve?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed design & invariants
+      description: Expected API surface, failure semantics, and how it should be tested.
+    validations:
+      required: true

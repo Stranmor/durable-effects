@@ -1246,20 +1246,23 @@ export class PostgresEffectLedger<TChannel extends string = string>
 
   async markHoldNotified(input: { idempotencyKey: string; nowIso: string }): Promise<void> {
     await this.ensureSchema();
-    const metaPatch = JSON.stringify({ hold_notified: true, hold_notified_at: input.nowIso });
     if (this.clockSource === "database") {
       await this.sql.query(
         `
         UPDATE ${this.qualifiedTable}
-        SET meta_json = COALESCE(meta_json, '{}'::jsonb) || ($2::text)::jsonb,
+        SET meta_json = COALESCE(meta_json, '{}'::jsonb) || jsonb_build_object(
+              'hold_notified', true,
+              'hold_notified_at', to_char(clock_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')
+            ),
             updated_at = clock_timestamp()
         WHERE idempotency_key = $1
           AND status <> 'confirmed'
         `,
-        [input.idempotencyKey, metaPatch],
+        [input.idempotencyKey],
       );
       return;
     }
+    const metaPatch = JSON.stringify({ hold_notified: true, hold_notified_at: input.nowIso });
     await this.sql.query(
       `
       UPDATE ${this.qualifiedTable}

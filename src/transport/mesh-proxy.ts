@@ -145,13 +145,17 @@ export function rankUpstreamsForDial(
       tier1Unknown.push(u);
       continue;
     }
+    const hasFailedAt = st.failedAtMs !== null && Number.isFinite(st.failedAtMs);
     const inFailureCooldown =
-      st.failedAtMs !== null &&
-      Number.isFinite(st.failedAtMs) &&
-      nowMs >= st.failedAtMs &&
-      nowMs - st.failedAtMs < failureCooldownMs;
+      hasFailedAt &&
+      nowMs >= st.failedAtMs! &&
+      nowMs - st.failedAtMs! < failureCooldownMs;
+    const cooldownExpired =
+      hasFailedAt &&
+      nowMs >= st.failedAtMs! &&
+      nowMs - st.failedAtMs! >= failureCooldownMs;
 
-    if (inFailureCooldown || st.ok === false) {
+    if (inFailureCooldown || (st.ok === false && !cooldownExpired)) {
       tier2Degraded.push(u);
     } else if (st.ok === true) {
       tier0Healthy.push(u);
@@ -250,10 +254,11 @@ export function probeUpstreamHttp2Health(
         req?.close();
       } catch {}
       try {
-        client?.close();
+        if (client && !client.destroyed) client.destroy();
       } catch {}
       try {
-        if (client && !client.destroyed) client.destroy();
+        const sock = client?.socket as Socket | undefined;
+        if (sock && !sock.destroyed) sock.destroy();
       } catch {}
       const now = Date.now();
       resolve({
@@ -280,8 +285,28 @@ export function probeUpstreamHttp2Health(
 
     try {
       client = http2.connect(`http://${formatAuthorityHost(target.host)}:${target.port}`);
+      const attachSocketClose = (sock: Socket | null | undefined): void => {
+        if (!sock) return;
+        const onPeerClosed = (reason: string): void => {
+          // Defer by one tick so buffered HTTP/2 response + END_STREAM frames settle first.
+          setImmediate(() => {
+            finish(false, null, reason);
+          });
+        };
+        sock.once("end", () => onPeerClosed("h2_socket_eof_before_response"));
+        sock.once("close", () => onPeerClosed("h2_socket_closed_before_response"));
+      };
+      attachSocketClose(client.socket as Socket | null | undefined);
+      client.once("connect", (_session, sock) => {
+        attachSocketClose(sock as Socket | null | undefined);
+      });
       client.once("error", (err) => {
         finish(false, null, `h2_connect:${err.message.slice(0, 140)}`);
+      });
+      client.once("close", () => {
+        setImmediate(() => {
+          finish(false, null, "h2_session_closed_before_response");
+        });
       });
 
       req = client.request({
@@ -325,6 +350,9 @@ export function probeUpstreamHttp2Health(
         } catch {
           finish(false, null, "http2_healthz_invalid_json");
         }
+      });
+      req.once("close", () => {
+        finish(false, null, "h2_stream_closed_before_end");
       });
       req.end();
     } catch (err) {

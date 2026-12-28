@@ -299,7 +299,7 @@ describe("Workflows — Quiet Hours, Multi-Leg Obligations & Epoch-Fenced Recurr
 
     // Conflicting contentSha256 while sleeping fails closed
     await expect(
-      runObligationWorkflow(ctx, gateway, { ...input, contentSha256: "ffffffffffffffff" }),
+      runObligationWorkflow(ctx, gateway, { ...input, contentSha256: "f".repeat(64) }),
     ).rejects.toThrow("Fail-closed");
 
     // Cancel immediately while sleeping
@@ -793,5 +793,179 @@ describe("Workflows — Quiet Hours, Multi-Leg Obligations & Epoch-Fenced Recurr
     expect(completed.legs.l1?.externalId).toBe("ext_morning_write");
     expect(writeAttempts).toBe(2);
     expect(committedRemotely).toBe(true);
+  });
+
+  test("runObligationWorkflow: night-1 absent reconcile NEVER shadows night-2 recovery in a journaled durable runtime, and inspectEffect stays inside runStep", async () => {
+    const stateMap = new Map<string, unknown>();
+    const stepJournal = new Map<string, unknown>();
+    let nowMs = Date.UTC(2026, 5, 1, 21, 59, 55);
+    let writeAttempts = 0;
+    let committedRemotely = false;
+    let wakeups = 0;
+    let inRunStepDepth = 0;
+    let ledgerReadsOutsideRunStep = 0;
+
+    const baseLedger = new InMemoryEffectLedger<"notify">();
+    const ledger = new Proxy(baseLedger, {
+      get(target, prop, receiver) {
+        if (prop === "get") {
+          return (...args: Parameters<typeof baseLedger.get>) => {
+            if (inRunStepDepth === 0) ledgerReadsOutsideRunStep++;
+            return target.get(...args);
+          };
+        }
+        return Reflect.get(target, prop, receiver);
+      },
+    });
+
+    const gateway = new ExternalEffectsGateway<"notify">({
+      ledger,
+      now: () => new Date(nowMs),
+      adapters: {
+        notify: {
+          channel: "notify",
+          deliveryClass: "readback_verified",
+          execute: async () => {
+            writeAttempts++;
+            if (writeAttempts === 1) {
+              // Attempt 1 (Night 1): ambiguous error BEFORE remote commit
+              nowMs = Date.UTC(2026, 5, 1, 22, 0, 2);
+              const e: EffectAdapterError = new Error("ETIMEDOUT_night1_before_commit");
+              e.ambiguous = true;
+              throw e;
+            }
+            // Attempt 2 (Morning 1 -> Night 2): remote commits, ACK drops into Night 2 quiet hours!
+            committedRemotely = true;
+            nowMs = Date.UTC(2026, 5, 2, 22, 0, 2);
+            const e: EffectAdapterError = new Error("ECONNRESET_night2_after_commit");
+            e.ambiguous = true;
+            throw e;
+          },
+          readback: async () => ({
+            found: committedRemotely,
+            definitive: true,
+            externalId: committedRemotely ? "ext_night2_committed" : null,
+          }),
+        },
+      },
+    });
+
+    const ctx: DurableExecutionContext = {
+      key: "acme:night1-to-night2-702",
+      nowMs: async () => nowMs,
+      sleepUntil: async () => {
+        wakeups++;
+      },
+      scheduleWakeup: async () => {
+        wakeups++;
+      },
+      runStep: async <T>(name: string, fn: () => Promise<T>): Promise<T> => {
+        // Real durable journal semantics: memoize completed steps by exact step name
+        if (stepJournal.has(name)) {
+          return structuredClone(stepJournal.get(name)) as T;
+        }
+        inRunStepDepth++;
+        try {
+          const val = await fn();
+          stepJournal.set(name, structuredClone(val));
+          return val;
+        } finally {
+          inRunStepDepth--;
+        }
+      },
+      getState: async <T>(k: string) => (stateMap.get(k) as T | null) ?? null,
+      setState: async <T>(k: string, v: T) => {
+        stateMap.set(k, v);
+      },
+    };
+
+    const input = {
+      scope: "acme",
+      entityId: "night1-to-night2-702",
+      contentSha256: computeCanonicalContentSha256({ order: 702 }),
+      executionMode: "quiet_hours_aware" as const,
+      quietHours: { enabled: true, startHour: 22, endHour: 9, utcOffsetMinutes: 0 },
+      legs: [{ legId: "l1", channel: "notify" as const, payload: { msg: "two-night" } }],
+    };
+
+    // 1. Night 1 pre-commit drop
+    await expect(runObligationWorkflow(ctx, gateway, input)).rejects.toThrow("ETIMEDOUT_night1_before_commit");
+    // 2. Night 1 reconcile returns null (proved absent) -> defers to morning 1
+    nowMs = Date.UTC(2026, 5, 1, 22, 0, 5);
+    const deferredNight1 = await runObligationWorkflow(ctx, gateway, input);
+    expect(deferredNight1.lifecycle).toBe("executing");
+    expect(wakeups).toBe(1);
+
+    // 3. Morning 1 executes, commits remotely, then drops ACK crossing into Night 2!
+    nowMs = Date.UTC(2026, 5, 2, 9, 0, 0);
+    await expect(runObligationWorkflow(ctx, gateway, input)).rejects.toThrow("ECONNRESET_night2_after_commit");
+    expect(committedRemotely).toBe(true);
+    expect(writeAttempts).toBe(2);
+
+    // 4. Night 2 retry MUST recover immediately via readback (NOT replay stale night-1 null and sleep 11h!)
+    nowMs = Date.UTC(2026, 5, 2, 22, 0, 5);
+    const recoveredNight2 = await runObligationWorkflow(ctx, gateway, input);
+    expect(recoveredNight2.lifecycle).toBe("completed");
+    expect(recoveredNight2.legs.l1?.outcome).toBe("confirmed_via_readback");
+    expect(recoveredNight2.legs.l1?.externalId).toBe("ext_night2_committed");
+    expect(wakeups).toBe(1); // Did NOT sleep a second night!
+    expect(writeAttempts).toBe(2); // Zero duplicate writes!
+    expect(ledgerReadsOutsideRunStep).toBe(0); // All ledger I/O stayed strictly inside ctx.runStep!
+  });
+
+  test("RecurringJob: custom_task runs inside ctx.runStep so crash before setState NEVER double-executes on replay", async () => {
+    const stateMap = new Map<string, unknown>();
+    const stepJournal = new Map<string, unknown>();
+    const nowMs = Date.UTC(2026, 5, 1, 12, 0, 0);
+    let taskExecutions = 0;
+    let crashNextSetStateAfterTask = false;
+
+    const ctx: RecurringJobContext = {
+      key: "job:custom-task-replay",
+      nowMs: async () => nowMs,
+      sleepUntil: async () => {},
+      runStep: async <T>(name: string, fn: () => Promise<T>): Promise<T> => {
+        if (stepJournal.has(name)) {
+          return structuredClone(stepJournal.get(name)) as T;
+        }
+        const val = await fn();
+        stepJournal.set(name, structuredClone(val));
+        return val;
+      },
+      getState: async <T>(k: string) => (stateMap.get(k) as T | null) ?? null,
+      setState: async <T>(k: string, v: T) => {
+        if (crashNextSetStateAfterTask && taskExecutions > 0) {
+          crashNextSetStateAfterTask = false;
+          throw new Error("SIMULATED_CRASH_BEFORE_SET_STATE");
+        }
+        stateMap.set(k, v);
+      },
+      executeTask: async () => {
+        taskExecutions++;
+        return { ok: true, durationMs: 12, error: null, summary: "done_once" };
+      },
+    };
+    const gw = new ExternalEffectsGateway({ ledger: new InMemoryEffectLedger(), adapters: {} });
+
+    await scheduleRecurringJob(ctx, {
+      jobId: "custom-task-replay",
+      scope: "ops",
+      mode: "custom_task",
+      taskName: "daily_billing",
+      intervalSec: 3600,
+    });
+
+    crashNextSetStateAfterTask = true;
+    await expect(runRecurringJobTick(ctx, gw, { expectedGeneration: 1 })).rejects.toThrow(
+      "SIMULATED_CRASH_BEFORE_SET_STATE",
+    );
+    expect(taskExecutions).toBe(1);
+
+    // Replay of the exact same tick MUST reuse journaled runStep output with ZERO second execution!
+    const replayed = await runRecurringJobTick(ctx, gw, { expectedGeneration: 1 });
+    expect(replayed.executed).toBe(true);
+    expect(replayed.state?.runsCompleted).toBe(1);
+    expect(replayed.state?.lastSummary).toBe("done_once");
+    expect(taskExecutions).toBe(1);
   });
 });

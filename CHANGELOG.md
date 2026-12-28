@@ -4,6 +4,21 @@ All notable changes to `durable-effects` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and semantic versioning.
 
+## [1.0.1] - 2026-12-28
+
+### Fixed
+
+- **Quiet-hours obligation replay safety (`src/workflows/obligation.ts`):** Moved `gateway.inspectEffect()` inside `ctx.runStep()` and keyed quiet-hours reconcile steps per attempt (`leg:<id>:reconcile:a<attempts>`) so a night-1 `null` reconcile never shadows a night-2 post-commit recovery after morning re-execution.
+- **Injective canonical hashing (`src/effects/gateway.ts`):** Escaped `$`-prefixed plain-object keys in `canonicalJson()` so tagged JS built-ins (`Date`, `bigint`, `RegExp`, `Uint8Array`, `Map`, `Set`, `undefined`, `NaN`/`±Infinity`) can never collide with plain JSON objects carrying `$date`/`$bigint`/etc.
+- **Gateway lease & validation hardening (`src/effects/gateway.ts`, `src/effects/ledger.ts`):**
+  - Recompute fresh attempt lease timestamps *after* `adapter.readback()` completes so slow readbacks never shrink the next attempt's lease budget.
+  - Validate `intent.contentSha256` against a strict 64-character hex SHA-256 format (`Fail-closed`).
+  - Wrap `ledger.markHoldNotified()` errors in `RetryableEffectError` for parity with Phase 2b `markConfirmed()`.
+  - Anchor `hold_notified_at` in `PostgresEffectLedger.markHoldNotified()` to PostgreSQL `clock_timestamp()` when `clockSource: "database"`.
+- **Replay-safe recurring custom tasks (`src/workflows/recurring-job.ts`):** Wrapped `mode: "custom_task"` `ctx.executeTask()` inside `ctx.runStep()` so crashes before `ctx.setState()` replay without double execution.
+- **L4 HTTP/2 proxy reliability (`src/transport/mesh-proxy.ts`):** Fixed `rankUpstreamsForDial()` so expired-cooldown upstreams move to tier 1 (matching contract) and attached `close` listeners in `probeUpstreamHttp2Health()` so premature clean TCP closes settle immediately instead of waiting for `timeoutMs`.
+- **Packaging, docs & supply-chain CI:** Disabled dangling `../src/` sourcemaps in `tsconfig.build.json`, declared optional `pg` peer dependency, aligned `SECURITY.md` identifier regex (`^[a-z_][a-z0-9_]{0,62}$`), pinned all GitHub Actions to 40-char commit SHAs, expanded CI to Node 20/22 (with subpath export + live `wrapPgPool` PostgreSQL 17 checks) and Bun 1.2/1.5, and added tag-triggered release workflow with SLSA build provenance attestation.
+
 ## [1.0.0] - 2026-12-28
 
 ### Added

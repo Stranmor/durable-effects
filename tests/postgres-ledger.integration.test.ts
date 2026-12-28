@@ -236,6 +236,26 @@ describe("PostgresEffectLedger — SQL contract & live PostgreSQL integration", 
     expect(queries.some((q) => q.sql.includes("ON CONFLICT (idempotency_key) DO NOTHING"))).toBe(true);
     expect(queries.some((q) => q.sql.includes("AND attempt_count = $3"))).toBe(true);
     expect(queries.some((q) => q.sql.includes("lease_expires_at <= $6::timestamptz"))).toBe(true);
+
+    // Database clockSource mode MUST anchor hold_notified_at to PostgreSQL clock_timestamp(), not worker clock
+    const dbClockQueries: Array<{ sql: string; params: readonly unknown[] }> = [];
+    const dbClockLedger = new PostgresEffectLedger(
+      {
+        query: async <T>(sql: string, params: readonly unknown[] = []): Promise<T[]> => {
+          dbClockQueries.push({ sql, params });
+          return [] as T[];
+        },
+      },
+      { schema: "test_contract_dbclock", clockSource: "database", allowInTest: true },
+    );
+    await dbClockLedger.markHoldNotified({
+      idempotencyKey: "eff:sql:hold",
+      nowIso: "1999-01-01T00:00:00.000Z",
+    });
+    const holdUpdate = dbClockQueries.find((q) => q.sql.includes("hold_notified_at"));
+    expect(holdUpdate).toBeDefined();
+    expect(holdUpdate!.sql).toContain("clock_timestamp()");
+    expect(holdUpdate!.params).toEqual(["eff:sql:hold"]);
   });
 
   const pgUrl = process.env.TEST_DATABASE_URL?.trim();

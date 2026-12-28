@@ -27,7 +27,7 @@ Standard retry loops—and even durable workflow engines—share a classic blind
 ## Architecture at a Glance
 
 ```mermaid
-flowchart LR
+flowchart TD
   Caller["Worker / AI Agent"] -->|"1. Prepare (INSERT ON CONFLICT DO NOTHING)"| PG[("PostgreSQL Effect Ledger\nin_flight_unknown + lease")]
   PG -->|"2. Lease Acquired (attempt_count = N)"| Ext["External API / Webhook"]
   Ext -->|"ACK received"| Confirm["Fenced Commit (attempt_count = N)\n-> confirmed"]
@@ -71,10 +71,12 @@ While an active attempt still holds a live lease (`now < leaseExpiresAtIso`), co
 Every release publishes a prebuilt ESM + `.d.ts` tarball and `SHA256SUMS` on [GitHub Releases](https://github.com/Stranmor/durable-effects/releases):
 
 ```bash
-curl -fsSLO https://github.com/Stranmor/durable-effects/releases/download/v1.0.0/durable-effects-1.0.0.tgz
-curl -fsSLO https://github.com/Stranmor/durable-effects/releases/download/v1.0.0/SHA256SUMS
+curl -fsSLO \
+  https://github.com/Stranmor/durable-effects/releases/download/v1.0.1/durable-effects-1.0.1.tgz
+curl -fsSLO \
+  https://github.com/Stranmor/durable-effects/releases/download/v1.0.1/SHA256SUMS
 sha256sum -c SHA256SUMS
-npm install ./durable-effects-1.0.0.tgz   # or: bun add ./durable-effects-1.0.0.tgz
+npm install ./durable-effects-1.0.1.tgz   # or: bun add ./durable-effects-1.0.1.tgz
 ```
 
 ### Build & Run from Source
@@ -119,11 +121,11 @@ $ bun src/cli.ts dst --seeds 50 --days 30 --brutal --verify-replay
 
 durable-effects DST (50 seeds × 30 virtual days = 1500 days, BRUTAL chaos)
 ──────────────────────────────────────────────────────────────────────────────
-  Wall time:                2453 ms
+  Wall time:                2210 ms
   Obligations converged:    4500 (10760 external effects, 2946 wallet entries)
-  Faults injected:          2369 node kills | 1352 partitions | 6122 worker SIGKILLs
-                            5021 post-commit TCP drops | 3488 duplicate triggers
-  Safeguards triggered:     3106 readback saves (prevented dupes) | 487 strict holds | 1533 lease backoffs
+  Faults injected:          2369 node kills | 1353 partitions | 6123 worker SIGKILLs
+                            5030 post-commit TCP drops | 3488 duplicate triggers
+  Safeguards triggered:     3106 readback saves (prevented dupes) | 486 strict holds | 1541 lease backoffs
   Invariant violations:     0
   Seed #1001 stateHash:     dfb8752bd3e053a25d0f3df0a2b6ef19...
   Bit-for-bit replay match: YES (exact SHA-256 match)
