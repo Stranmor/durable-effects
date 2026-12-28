@@ -83,12 +83,12 @@ describe("PostgresEffectLedger — SQL contract & live PostgreSQL integration", 
     expect(createIdxs[0]).not.toBe(createIdxs[1]);
     expect(createIdxs[2]).toBe(createIdxs[0]);
 
-    // When information_schema.columns already reports lease_expires_at present, ensureSchema MUST NOT issue ALTER TABLE
+    // When information_schema.columns & pg_indexes already report schema migrated, ensureSchema MUST NOT issue ALTER TABLE or CREATE INDEX
     const migratedSql: string[] = [];
     const alreadyMigratedExecutor: SqlExecutor = {
       query: async (sql) => {
         migratedSql.push(sql);
-        if (sql.includes("information_schema.columns")) {
+        if (sql.includes("information_schema.columns") || sql.includes("pg_indexes")) {
           return [{ present: 1 }];
         }
         return [];
@@ -101,6 +101,7 @@ describe("PostgresEffectLedger — SQL contract & live PostgreSQL integration", 
     });
     await migratedLedger.ensureSchema();
     expect(migratedSql.some((s) => s.includes("ALTER TABLE"))).toBe(false);
+    expect(migratedSql.some((s) => s.includes("CREATE INDEX"))).toBe(false);
 
     // Verify ensureSchema retries PG SQLSTATE 23505 across 3+ consecutive catalog races on BOTH CREATE TABLE and CREATE INDEX
     let tableAttempts = 0;

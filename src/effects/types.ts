@@ -186,6 +186,8 @@ export interface EffectLedgerStore<TChannel extends string = string> {
     nowIso: string;
     /** Fencing token: when set, update succeeds ONLY if `status = 'in_flight_unknown' AND attempt_count = expectedAttemptCount`. */
     expectedAttemptCount?: number;
+    /** When true, update succeeds ONLY if the active attempt lease has already expired (`lease_expires_at <= now`). */
+    requireExpiredLease?: boolean;
     meta?: Record<string, unknown>;
   }): Promise<EffectLedgerRecord<TChannel>>;
   markFailed(input: {
@@ -198,8 +200,9 @@ export interface EffectLedgerStore<TChannel extends string = string> {
     meta?: Record<string, unknown>;
   }): Promise<EffectLedgerRecord<TChannel>>;
   /**
-   * Extends an active `in_flight_unknown` lease for long-running external operations.
-   * Fenced by `expectedAttemptCount`: returns `true` only if this attempt still owns the row.
+   * Extends an active (non-expired) `in_flight_unknown` lease for long-running external operations.
+   * Fenced by `expectedAttemptCount` and active lease expiry: returns `true` only if this attempt
+   * still owns the row and its lease has not yet expired.
    */
   renewAttemptLease?(input: {
     idempotencyKey: string;

@@ -1,4 +1,4 @@
-import { createServer as createTcpServer, connect as tcpConnect, type Socket } from "node:net";
+import { createServer as createTcpServer, connect as tcpConnect, isIPv6, type Socket } from "node:net";
 import { createServer as createHttpServer } from "node:http";
 import * as http2 from "node:http2";
 
@@ -61,7 +61,6 @@ export interface MeshProxyHandle {
 }
 
 const VALID_HOSTNAME_OR_IPV4 = /^[a-zA-Z0-9.-]+$/;
-const VALID_IPV6 = /^[0-9a-fA-F:]+$/;
 const MAX_HEALTH_BODY_BYTES = 16_384;
 const MAX_PRECONNECT_BUFFER_BYTES = 256 * 1024;
 
@@ -77,7 +76,7 @@ function formatAuthorityHost(host: string): string {
 
 function isValidHost(host: string): boolean {
   if (!host || host.length > 253) return false;
-  if (host.includes(":")) return VALID_IPV6.test(host);
+  if (host.includes(":")) return isIPv6(host);
   if (!VALID_HOSTNAME_OR_IPV4.test(host)) return false;
   if (host.startsWith(".") || host.endsWith(".")) return false;
   const labels = host.split(".");

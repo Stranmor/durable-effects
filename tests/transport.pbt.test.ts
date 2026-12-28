@@ -658,8 +658,16 @@ describe("Transport — L4 HTTP/2 Mesh Proxy & Multi-Node Failover Client", () =
     expect(capturedRedirect).toBe("error");
     expect(capturedProbeRedirect).toBe("error");
 
-    // Malformed DNS labels in parseUpstreams are rejected fail-closed
-    expect(parseUpstreams(".evil:80,evil.:80,a..b:80,-bad.com:80,bad-.com:80", [])).toEqual([]);
+    // Malformed DNS labels and syntactically invalid IPv6 literals in parseUpstreams are rejected fail-closed
+    expect(parseUpstreams(".evil:80,evil.:80,a..b:80,-bad.com:80,bad-.com:80,[:::]:80,[1:2:3:4:5:6:7:8:9]:80", [])).toEqual([]);
+    expect(parseUpstreams("[::1]:8080", [])).toEqual([{ host: "::1", port: 8080, label: "[::1]:8080" }]);
+
+    // 409/412/423 are ambiguous (NOT definitePreAcceptFailure) so idempotent conflict responses reconcile via readback
+    for (const ambiguous4xx of [408, 409, 412, 423, 429]) {
+      expect(isDefinitePreAcceptFailure(null, ambiguous4xx)).toBe(false);
+    }
+    expect(isDefinitePreAcceptFailure(null, 400)).toBe(true);
+    expect(isDefinitePreAcceptFailure(null, 422)).toBe(true);
 
     expect(orderEndpointsForAttempt(endpoints, "round_robin", 1)).toEqual([
       "http://node-b:8080",

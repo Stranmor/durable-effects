@@ -4,6 +4,15 @@ All notable changes to `durable-effects` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and semantic versioning.
 
+## [1.0.8] - 2026-12-28
+
+### Fixed
+
+- **Lease-expiry fencing on `renewAttemptLease()` and expired-lease `markAmbiguousHold()` (`src/effects/ledger.ts`, `src/effects/gateway.ts`, `src/effects/types.ts`):** `renewAttemptLease()` now requires an active (non-expired) lease so a stalled worker can never revive an expired lease, and recovery-path `markAmbiguousHold(..., { requireExpiredLease: true })` enforces `lease_expires_at <= now` so an active renewed lease on `at_most_once_strict` cannot be forced into a false `ambiguous_hold`.
+- **Zero-lock index bootstrap on rolling restarts (`src/effects/ledger.ts`):** `PostgresEffectLedger.ensureSchema()` now checks `pg_indexes` read-only before executing `CREATE INDEX IF NOT EXISTS`, avoiding unnecessary `ShareLock` acquisition on already-migrated tables alongside the `information_schema.columns` check.
+- **Ambiguous conflict HTTP status classification (`src/transport/cluster-client.ts`, `README.md`):** Excluded `409 Conflict`, `412 Precondition Failed`, and `423 Locked` from `isDefinitePreAcceptFailure()` and Usage Example 1's `definiteNotSent` fast-path so duplicate/in-flight conflict responses reconcile via readback instead of assuming non-execution.
+- **Strict RFC 4291 IPv6 literal validation & workflow cleanup (`src/transport/mesh-proxy.ts`, `src/workflows/obligation.ts`):** Replaced the permissive IPv6 character-class regex in `isValidHost()` with `node:net`'s `isIPv6()` and removed an unreachable defensive branch in `runObligationWorkflow()`.
+
 ## [1.0.7] - 2026-12-28
 
 ### Fixed

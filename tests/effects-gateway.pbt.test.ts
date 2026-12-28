@@ -1350,5 +1350,54 @@ describe("ExternalEffectsGateway — PBT, lease concurrency, fencing & fail-clos
     await expect(
       gw.execute({ scope: "acme", entityId: "nd:1", channel: "webhook", contentSha256: sha, payload }),
     ).rejects.toThrow("Readback inconclusive");
+
+    // Expired lease CANNOT be revived by renewAttemptLease, and active lease CANNOT be forced into ambiguous_hold via requireExpiredLease
+    const leaseStart = "2026-06-01T12:00:00.000Z";
+    await ledger.beginAttempt({
+      idempotencyKey: "eff:lease-fence",
+      scope: "acme",
+      entityId: "wire:1",
+      channel: "webhook",
+      deliveryClass: "at_most_once_strict",
+      contentSha256: "bbbbbbbbbbbbbbbb",
+      nowIso: leaseStart,
+      leaseDurationMs: 10_000,
+    });
+    // While lease is active (at +5s), recovery markAmbiguousHold with requireExpiredLease: true MUST NOT transition to ambiguous_hold
+    const blockedHold = await ledger.markAmbiguousHold({
+      idempotencyKey: "eff:lease-fence",
+      error: "premature_recovery",
+      nowIso: "2026-06-01T12:00:05.000Z",
+      expectedAttemptCount: 1,
+      requireExpiredLease: true,
+    });
+    expect(blockedHold.status).toBe("in_flight_unknown");
+    // Renew while still active (+5s) succeeds
+    expect(
+      await ledger.renewAttemptLease({
+        idempotencyKey: "eff:lease-fence",
+        expectedAttemptCount: 1,
+        nowIso: "2026-06-01T12:00:05.000Z",
+        leaseDurationMs: 10_000,
+      }),
+    ).toBe(true);
+    // After renewed lease expires (+20s), renewAttemptLease MUST return false (cannot revive expired lease)
+    expect(
+      await ledger.renewAttemptLease({
+        idempotencyKey: "eff:lease-fence",
+        expectedAttemptCount: 1,
+        nowIso: "2026-06-01T12:00:20.000Z",
+        leaseDurationMs: 10_000,
+      }),
+    ).toBe(false);
+    // Once expired (+20s), markAmbiguousHold with requireExpiredLease: true transitions cleanly
+    const validHold = await ledger.markAmbiguousHold({
+      idempotencyKey: "eff:lease-fence",
+      error: "expired_recovery",
+      nowIso: "2026-06-01T12:00:20.000Z",
+      expectedAttemptCount: 1,
+      requireExpiredLease: true,
+    });
+    expect(validHold.status).toBe("ambiguous_hold");
   });
 });

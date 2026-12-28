@@ -458,9 +458,6 @@ export async function runObligationWorkflow<TChannel extends string = string>(
       },
     );
     const escalationConfirmed = isConfirmedOutcome(escOutcome.outcome);
-    if (!escalationConfirmed && finalLifecycle === "completed") {
-      finalLifecycle = "completed_with_hold";
-    }
     state = {
       ...state,
       escalationEmitted: escalationConfirmed,

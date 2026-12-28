@@ -55,7 +55,10 @@ export interface PreAcceptClassificationOptions {
  *   are strictly AMBIGUOUS (`false`), because an upstream node or proxy may have committed
  *   the mutation before dropping/failing the response. Pass `{ treat503AsPreAccept: true }`
  *   only when your ingress guarantees `503` is never emitted post-accept.
- * - Non-408/429 `4xx` responses are pre-accept rejections (`true`).
+ * - HTTP `408 Request Timeout`, `409 Conflict`, `412 Precondition Failed`, `423 Locked`,
+ *   and `429 Too Many Requests` are treated as AMBIGUOUS (`false`) because `409`/`412`/`423`
+ *   frequently indicate an already-committed or in-flight duplicate resource on idempotent APIs.
+ * - Other `4xx` responses (e.g. `400`, `401`, `403`, `404`, `422`) are pre-accept rejections (`true`).
  * - Pre-connect socket errors (`ECONNREFUSED`, `ENOTFOUND`, `EHOSTUNREACH`, etc.) are pre-accept (`true`).
  */
 export function isDefinitePreAcceptFailure(
@@ -65,7 +68,15 @@ export function isDefinitePreAcceptFailure(
 ): boolean {
   if (typeof statusCode === "number") {
     if (statusCode === 503) return opts?.treat503AsPreAccept === true;
-    if (statusCode >= 400 && statusCode < 500 && statusCode !== 408 && statusCode !== 429) {
+    if (
+      statusCode >= 400 &&
+      statusCode < 500 &&
+      statusCode !== 408 &&
+      statusCode !== 409 &&
+      statusCode !== 412 &&
+      statusCode !== 423 &&
+      statusCode !== 429
+    ) {
       return true;
     }
     return false;

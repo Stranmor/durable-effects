@@ -446,6 +446,7 @@ export class ExternalEffectsGateway<TChannel extends string = string> {
             error: holdErr,
             nowIso: postCheckIso,
             expectedAttemptCount: existing.attemptCount,
+            requireExpiredLease: true,
             meta: { held_on_retry_of_in_flight_unknown: true },
           });
           if (held.status === "confirmed") {
@@ -493,6 +494,7 @@ export class ExternalEffectsGateway<TChannel extends string = string> {
               error: holdErr,
               nowIso: holdNowIso,
               expectedAttemptCount: existing.attemptCount,
+              requireExpiredLease: true,
             });
             if (held.status === "confirmed") {
               return {

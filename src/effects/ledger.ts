@@ -236,6 +236,7 @@ export class InMemoryEffectLedger<TChannel extends string = string>
     error: string;
     nowIso: string;
     expectedAttemptCount?: number;
+    requireExpiredLease?: boolean;
     meta?: Record<string, unknown>;
   }): Promise<EffectLedgerRecord<TChannel>> {
     const existing = this.records.get(input.idempotencyKey);
@@ -249,6 +250,9 @@ export class InMemoryEffectLedger<TChannel extends string = string>
       input.expectedAttemptCount !== undefined &&
       existing.attemptCount !== input.expectedAttemptCount
     ) {
+      return { ...existing, meta: { ...existing.meta } };
+    }
+    if (input.requireExpiredLease && isLeaseActive(existing.leaseExpiresAtIso, input.nowIso)) {
       return { ...existing, meta: { ...existing.meta } };
     }
     const next: EffectLedgerRecord<TChannel> = {
@@ -307,7 +311,8 @@ export class InMemoryEffectLedger<TChannel extends string = string>
     if (
       !existing ||
       existing.status !== "in_flight_unknown" ||
-      existing.attemptCount !== input.expectedAttemptCount
+      existing.attemptCount !== input.expectedAttemptCount ||
+      !isLeaseActive(existing.leaseExpiresAtIso, input.nowIso)
     ) {
       return false;
     }
@@ -699,12 +704,27 @@ export class PostgresEffectLedger<TChannel extends string = string>
       }
       // Collision-free index identifier strictly within PostgreSQL's 63-byte NAMEDATALEN limit.
       const idxName = buildScopeStatusIndexName(this.tableName);
-      const createIndexSql = `
-        CREATE INDEX IF NOT EXISTS ${idxName}
-          ON ${this.qualifiedTable} (scope, status, updated_at DESC)
-      `;
-      // Concurrent CREATE INDEX IF NOT EXISTS across processes can raise 23505 on pg_class_relname_nsp_index.
-      await runDdlWithCatalogRaceRetry(() => this.sql.query(createIndexSql));
+      // Check pg_indexes read-only before CREATE INDEX IF NOT EXISTS so rolling restarts
+      // against already-migrated tables never take a ShareLock on the parent table.
+      const idxRows = await this.sql.query(
+        `
+          SELECT 1 AS present
+          FROM pg_indexes
+          WHERE schemaname = $1
+            AND tablename = $2
+            AND indexname = $3
+          LIMIT 1
+        `,
+        [this.schema, this.tableName, idxName],
+      );
+      if (idxRows.length === 0) {
+        const createIndexSql = `
+          CREATE INDEX IF NOT EXISTS ${idxName}
+            ON ${this.qualifiedTable} (scope, status, updated_at DESC)
+        `;
+        // Concurrent CREATE INDEX IF NOT EXISTS across processes can raise 23505 on pg_class_relname_nsp_index.
+        await runDdlWithCatalogRaceRetry(() => this.sql.query(createIndexSql));
+      }
     };
 
     const promise = runDdl().catch((err) => {
@@ -1114,12 +1134,19 @@ export class PostgresEffectLedger<TChannel extends string = string>
     error: string;
     nowIso: string;
     expectedAttemptCount?: number;
+    requireExpiredLease?: boolean;
     meta?: Record<string, unknown>;
   }): Promise<EffectLedgerRecord<TChannel>> {
     await this.ensureSchema();
     const metaPatch = JSON.stringify(input.meta ?? {});
     const hasFence = input.expectedAttemptCount !== undefined;
     const useDbClock = this.clockSource === "database";
+    const expiryClauseDb = input.requireExpiredLease
+      ? "AND (lease_expires_at IS NULL OR lease_expires_at <= clock_timestamp())"
+      : "";
+    const expiryClauseClient = input.requireExpiredLease
+      ? "AND (lease_expires_at IS NULL OR lease_expires_at <= $4::timestamptz)"
+      : "";
     const rows = useDbClock
       ? hasFence
         ? await this.sql.query(
@@ -1133,6 +1160,7 @@ export class PostgresEffectLedger<TChannel extends string = string>
             WHERE idempotency_key = $1
               AND status = 'in_flight_unknown'
               AND attempt_count = $4
+              ${expiryClauseDb}
             RETURNING *
             `,
             [
@@ -1152,6 +1180,7 @@ export class PostgresEffectLedger<TChannel extends string = string>
                 updated_at = clock_timestamp()
             WHERE idempotency_key = $1
               AND status = 'in_flight_unknown'
+              ${expiryClauseDb}
             RETURNING *
             `,
             [input.idempotencyKey, input.error.slice(0, 500), metaPatch],
@@ -1168,6 +1197,7 @@ export class PostgresEffectLedger<TChannel extends string = string>
             WHERE idempotency_key = $1
               AND status = 'in_flight_unknown'
               AND attempt_count = $5
+              ${expiryClauseClient}
             RETURNING *
             `,
             [
@@ -1188,6 +1218,7 @@ export class PostgresEffectLedger<TChannel extends string = string>
                 updated_at = $4::timestamptz
             WHERE idempotency_key = $1
               AND status = 'in_flight_unknown'
+              ${expiryClauseClient}
             RETURNING *
             `,
             [input.idempotencyKey, input.error.slice(0, 500), metaPatch, input.nowIso],
@@ -1316,6 +1347,8 @@ export class PostgresEffectLedger<TChannel extends string = string>
         WHERE idempotency_key = $1
           AND status = 'in_flight_unknown'
           AND attempt_count = $2
+          AND lease_expires_at IS NOT NULL
+          AND lease_expires_at > clock_timestamp()
         RETURNING idempotency_key
         `,
         [input.idempotencyKey, input.expectedAttemptCount, durationMs],
@@ -1334,6 +1367,8 @@ export class PostgresEffectLedger<TChannel extends string = string>
       WHERE idempotency_key = $1
         AND status = 'in_flight_unknown'
         AND attempt_count = $2
+        AND lease_expires_at IS NOT NULL
+        AND lease_expires_at > $4::timestamptz
       RETURNING idempotency_key
       `,
       [input.idempotencyKey, input.expectedAttemptCount, nextExpiry, input.nowIso],
