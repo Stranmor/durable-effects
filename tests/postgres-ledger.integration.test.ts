@@ -135,6 +135,72 @@ describe("PostgresEffectLedger — SQL contract & live PostgreSQL integration", 
     await raceLedger.ensureSchema();
     expect(tableAttempts).toBe(4);
     expect(indexAttempts).toBe(4);
+
+    // SQL-contract check for lease-expiry predicates in renewAttemptLease() and markAmbiguousHold(requireExpiredLease)
+    for (const clockMode of ["database", "caller"] as const) {
+      const captured: string[] = [];
+      const mockExec: SqlExecutor = {
+        query: async (sql) => {
+          captured.push(sql);
+          if (sql.includes("information_schema.columns") || sql.includes("pg_indexes")) {
+            return [{ present: 1 }];
+          }
+          if (sql.includes("SELECT *")) {
+            return [
+              {
+                idempotency_key: "eff:fence",
+                scope: "acme",
+                entity_id: "ord-1",
+                channel: "webhook",
+                delivery_class: "at_most_once_strict",
+                content_sha256: "aaaaaaaaaaaaaaaa",
+                status: "in_flight_unknown",
+                attempt_count: 1,
+                lease_expires_at: "2026-06-01T12:00:30.000Z",
+                lease_active: true,
+                external_id: null,
+                external_url: null,
+                last_error: null,
+                readback_checked_at: null,
+                meta_json: {},
+                created_at: "2026-06-01T12:00:00.000Z",
+                updated_at: "2026-06-01T12:00:00.000Z",
+              },
+            ];
+          }
+          return [];
+        },
+      };
+      const contractLedger = new PostgresEffectLedger(mockExec, {
+        schema: "app_ledger",
+        tableName: "lease_contract",
+        clockSource: clockMode,
+        allowInTest: true,
+      });
+      const renewed = await contractLedger.renewAttemptLease({
+        idempotencyKey: "eff:fence",
+        expectedAttemptCount: 1,
+        nowIso: "2026-06-01T12:00:40.000Z",
+        leaseDurationMs: 10_000,
+      });
+      expect(renewed).toBe(false);
+      await contractLedger.markAmbiguousHold({
+        idempotencyKey: "eff:fence",
+        error: "expired_check",
+        nowIso: "2026-06-01T12:00:10.000Z",
+        expectedAttemptCount: 1,
+        requireExpiredLease: true,
+      });
+      const renewSql = captured.find((s) => s.includes("SET lease_expires_at =")) ?? "";
+      const holdSql = captured.find((s) => s.includes("SET status = 'ambiguous_hold'")) ?? "";
+      if (clockMode === "database") {
+        expect(renewSql).toContain("lease_expires_at > clock_timestamp()");
+        expect(holdSql).toContain("lease_expires_at <= clock_timestamp()");
+      } else {
+        expect(renewSql).toContain("lease_expires_at > $4::timestamptz");
+        expect(holdSql).toContain("lease_expires_at <= $4::timestamptz");
+      }
+    }
   });
 
   test("SQL contract: issues parameterized ON CONFLICT DO NOTHING, lease-guarded CAS, attempt fencing, and confirmed immutability", async () => {
@@ -384,6 +450,15 @@ describe("PostgresEffectLedger — SQL contract & live PostgreSQL integration", 
           leaseDurationMs: 30_000,
         });
         expect(renewedStale).toBe(false);
+        // Active renewed DB-clock lease MUST NOT be forced into ambiguous_hold via requireExpiredLease: true
+        const blockedDbHold = await dbClockLedger.markAmbiguousHold({
+          idempotencyKey: dbKey,
+          error: "premature_db_recovery",
+          nowIso: new Date().toISOString(),
+          expectedAttemptCount: 1,
+          requireExpiredLease: true,
+        });
+        expect(blockedDbHold.status).toBe("in_flight_unknown");
         await dbClockLedger.releaseAttemptLease({
           idempotencyKey: dbKey,
           expectedAttemptCount: 1,
@@ -392,6 +467,23 @@ describe("PostgresEffectLedger — SQL contract & live PostgreSQL integration", 
         });
         const afterRelease = await dbClockLedger.get(dbKey);
         expect(afterRelease?.leaseActive).toBe(false);
+        // Once lease has expired/released, renewAttemptLease MUST return false (cannot revive expired lease)
+        const revivedAfterExpiry = await dbClockLedger.renewAttemptLease({
+          idempotencyKey: dbKey,
+          expectedAttemptCount: 1,
+          nowIso: new Date().toISOString(),
+          leaseDurationMs: 30_000,
+        });
+        expect(revivedAfterExpiry).toBe(false);
+        // And markAmbiguousHold(..., { requireExpiredLease: true }) now transitions cleanly to ambiguous_hold
+        const expiredDbHold = await dbClockLedger.markAmbiguousHold({
+          idempotencyKey: dbKey,
+          error: "expired_db_recovery",
+          nowIso: new Date().toISOString(),
+          expectedAttemptCount: 1,
+          requireExpiredLease: true,
+        });
+        expect(expiredDbHold.status).toBe("ambiguous_hold");
 
         const key = "eff:pg:live:race:1";
         const base = {

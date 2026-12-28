@@ -1399,5 +1399,61 @@ describe("ExternalEffectsGateway — PBT, lease concurrency, fencing & fail-clos
       requireExpiredLease: true,
     });
     expect(validHold.status).toBe("ambiguous_hold");
+
+    // ExternalEffectsGateway validates leaseDurationMs fail-closed with RangeError
+    for (const badLease of [0, -100, Number.NaN, Number.POSITIVE_INFINITY]) {
+      expect(
+        () => new ExternalEffectsGateway({ ledger, adapters: {}, leaseDurationMs: badLease }),
+      ).toThrow(RangeError);
+    }
+
+    // Fenced-out definiteNotSent failure MUST surface RetryableEffectError({ ambiguous: true }) instead of { ambiguous: false }
+    let nowIso = "2026-06-01T13:00:00.000Z";
+    const fencedLedger = new InMemoryEffectLedger<"webhook">();
+    const fencedGw = new ExternalEffectsGateway<"webhook">({
+      ledger: fencedLedger,
+      leaseDurationMs: 5_000,
+      now: () => new Date(nowIso),
+      adapters: {
+        webhook: {
+          channel: "webhook",
+          deliveryClass: "readback_verified",
+          execute: async (_intent, key) => {
+            // Simulate lease expiry and Worker B taking over attempt #2 before Worker A throws definiteNotSent
+            nowIso = "2026-06-01T13:00:10.000Z";
+            await fencedLedger.beginAttempt({
+              idempotencyKey: key,
+              scope: "acme",
+              entityId: "fenced-1",
+              channel: "webhook",
+              deliveryClass: "readback_verified",
+              contentSha256: computeCanonicalContentSha256({ x: 1 }),
+              nowIso,
+              leaseDurationMs: 5_000,
+              allowInFlightTakeover: true,
+              expectedAttemptCount: 1,
+            });
+            const err: EffectAdapterError = new Error("late_pre_send_400");
+            err.definiteNotSent = true;
+            throw err;
+          },
+          readback: async () => ({ found: false, definitive: true }),
+        },
+      },
+    });
+    let fencedErr: unknown;
+    try {
+      await fencedGw.execute({
+        scope: "acme",
+        entityId: "fenced-1",
+        channel: "webhook",
+        contentSha256: computeCanonicalContentSha256({ x: 1 }),
+        payload: { x: 1 },
+      });
+    } catch (e) {
+      fencedErr = e;
+    }
+    expect(fencedErr).toBeInstanceOf(RetryableEffectError);
+    expect((fencedErr as RetryableEffectError).ambiguous).toBe(true);
   });
 });

@@ -4,13 +4,22 @@ All notable changes to `durable-effects` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and semantic versioning.
 
+## [1.0.9] - 2026-12-28
+
+### Fixed
+
+- **Aligned `ClusterFailoverClient.requestWithFailover()` with `isDefinitePreAcceptFailure()` on HTTP `409`/`412`/`423` (`src/transport/cluster-client.ts`):** `ClusterFailoverClient` now delegates 4xx pre-accept classification directly to `isDefinitePreAcceptFailure()`, so `409 Conflict`, `412 Precondition Failed`, and `423 Locked` fail closed on mutating requests with `definitePreAcceptFailure: false` instead of throwing `definitePreAcceptFailure: true`.
+- **Strict IPv4 validation for all-numeric hostnames (`src/transport/mesh-proxy.ts`):** `isValidHost()` now validates hosts with all-numeric final labels via `node:net`'s `isIPv4()`, rejecting invalid numeric hosts such as `999.999.999.999`, `1.2.3`, and `123`.
+- **Fail-closed option validation, fenced pre-send ambiguity, and manual trigger nonce idempotency (`src/effects/gateway.ts`, `src/transport/cluster-client.ts`, `src/workflows/recurring-job.ts`):** `ExternalEffectsGateway` (`leaseDurationMs`) and `ClusterFailoverClient` (`maxResponseBytes`) now throw `RangeError` on invalid values instead of falling back silently; a fenced-out `definiteNotSent` error surfaces `RetryableEffectError({ ambiguous: true })` (or `ambiguous_hold`) instead of claiming `{ ambiguous: false }`; and `triggerRecurringJobOnce()` deduplicates replayed manual `nonce` values without double-counting counters.
+- **Live PostgreSQL & SQL-contract lease-expiry tests and README layout polish (`tests/`, `README.md`):** Added end-to-end `ClusterFailoverClient` `409`/`412`/`423` tests, SQL-contract and live PostgreSQL 17 tests for `requireExpiredLease` and expired-lease `renewAttemptLease()` rejection, wrapped long lines in Usage Example 1 to avoid horizontal scrolling at 1440px, and switched the architecture Mermaid diagram to top-down layout with clean spacing from GitHub's zoom overlay.
+
 ## [1.0.8] - 2026-12-28
 
 ### Fixed
 
 - **Lease-expiry fencing on `renewAttemptLease()` and expired-lease `markAmbiguousHold()` (`src/effects/ledger.ts`, `src/effects/gateway.ts`, `src/effects/types.ts`):** `renewAttemptLease()` now requires an active (non-expired) lease so a stalled worker can never revive an expired lease, and recovery-path `markAmbiguousHold(..., { requireExpiredLease: true })` enforces `lease_expires_at <= now` so an active renewed lease on `at_most_once_strict` cannot be forced into a false `ambiguous_hold`.
 - **Zero-lock index bootstrap on rolling restarts (`src/effects/ledger.ts`):** `PostgresEffectLedger.ensureSchema()` now checks `pg_indexes` read-only before executing `CREATE INDEX IF NOT EXISTS`, avoiding unnecessary `ShareLock` acquisition on already-migrated tables alongside the `information_schema.columns` check.
-- **Ambiguous conflict HTTP status classification (`src/transport/cluster-client.ts`, `README.md`):** Excluded `409 Conflict`, `412 Precondition Failed`, and `423 Locked` from `isDefinitePreAcceptFailure()` and Usage Example 1's `definiteNotSent` fast-path so duplicate/in-flight conflict responses reconcile via readback instead of assuming non-execution.
+- **Ambiguous conflict HTTP status helper (`src/transport/cluster-client.ts`, `README.md`):** Excluded `409 Conflict`, `412 Precondition Failed`, and `423 Locked` from `isDefinitePreAcceptFailure()` and Usage Example 1's `definiteNotSent` fast-path *(end-to-end `ClusterFailoverClient.requestWithFailover()` alignment completed in `v1.0.9`)*.
 - **Strict RFC 4291 IPv6 literal validation & workflow cleanup (`src/transport/mesh-proxy.ts`, `src/workflows/obligation.ts`):** Replaced the permissive IPv6 character-class regex in `isValidHost()` with `node:net`'s `isIPv6()` and removed an unreachable defensive branch in `runObligationWorkflow()`.
 
 ## [1.0.7] - 2026-12-28

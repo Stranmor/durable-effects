@@ -1,4 +1,4 @@
-import { createServer as createTcpServer, connect as tcpConnect, isIPv6, type Socket } from "node:net";
+import { createServer as createTcpServer, connect as tcpConnect, isIPv4, isIPv6, type Socket } from "node:net";
 import { createServer as createHttpServer } from "node:http";
 import * as http2 from "node:http2";
 
@@ -80,6 +80,12 @@ function isValidHost(host: string): boolean {
   if (!VALID_HOSTNAME_OR_IPV4.test(host)) return false;
   if (host.startsWith(".") || host.endsWith(".")) return false;
   const labels = host.split(".");
+  const lastLabel = labels[labels.length - 1] ?? "";
+  // Per RFC 1123 / WHATWG host parsing, a host whose final label is all-numeric
+  // (e.g. `999.999.999.999`, `1.2.3`, `123`) must be a valid IPv4 literal, never DNS.
+  if (/^\d+$/.test(lastLabel)) {
+    return isIPv4(host);
+  }
   return labels.every(
     (label) =>
       label.length >= 1 &&

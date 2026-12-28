@@ -658,13 +658,68 @@ describe("Transport — L4 HTTP/2 Mesh Proxy & Multi-Node Failover Client", () =
     expect(capturedRedirect).toBe("error");
     expect(capturedProbeRedirect).toBe("error");
 
-    // Malformed DNS labels and syntactically invalid IPv6 literals in parseUpstreams are rejected fail-closed
-    expect(parseUpstreams(".evil:80,evil.:80,a..b:80,-bad.com:80,bad-.com:80,[:::]:80,[1:2:3:4:5:6:7:8:9]:80", [])).toEqual([]);
-    expect(parseUpstreams("[::1]:8080", [])).toEqual([{ host: "::1", port: 8080, label: "[::1]:8080" }]);
+    // Invalid maxResponseBytes fails closed with RangeError
+    for (const badMax of [0, -1, 512, Number.NaN, Number.POSITIVE_INFINITY]) {
+      expect(
+        () => new ClusterFailoverClient({ endpoints: ["http://node-a:8080"], maxResponseBytes: badMax }),
+      ).toThrow(RangeError);
+    }
 
-    // 409/412/423 are ambiguous (NOT definitePreAcceptFailure) so idempotent conflict responses reconcile via readback
+    // Malformed DNS labels, invalid IPv4/numeric hosts, and invalid IPv6 literals are rejected fail-closed
+    expect(
+      parseUpstreams(
+        ".evil:80,evil.:80,a..b:80,-bad.com:80,bad-.com:80,999.999.999.999:80,1.2.3:80,123:80,[:::]:80,[1:2:3:4:5:6:7:8:9]:80",
+        [],
+      ),
+    ).toEqual([]);
+    expect(parseUpstreams("127.0.0.1:8080,[::1]:8080", [])).toEqual([
+      { host: "127.0.0.1", port: 8080, label: "127.0.0.1:8080" },
+      { host: "::1", port: 8080, label: "[::1]:8080" },
+    ]);
+
+    // 409/412/423 are ambiguous (NOT definitePreAcceptFailure) both in helper AND end-to-end in ClusterFailoverClient
     for (const ambiguous4xx of [408, 409, 412, 423, 429]) {
       expect(isDefinitePreAcceptFailure(null, ambiguous4xx)).toBe(false);
+      let postCalls = 0;
+      const postClient = new ClusterFailoverClient({
+        endpoints: ["http://node-a:8080", "http://node-b:8080"],
+        fetchImpl: async () => {
+          postCalls++;
+          return new Response(JSON.stringify({ detail: "conflict_or_limit" }), { status: ambiguous4xx });
+        },
+      });
+      let postErr: unknown;
+      try {
+        await postClient.postIdempotent({
+          path: "/submit",
+          payload: { status: ambiguous4xx },
+          idempotencyKey: `idem-${ambiguous4xx}`,
+        });
+      } catch (e) {
+        postErr = e;
+      }
+      expect(postErr).toBeInstanceOf(ClusterSubmitError);
+      expect((postErr as ClusterSubmitError).definitePreAcceptFailure).toBe(false);
+      // Fail closed immediately on node-a without re-POSTing to node-b
+      expect(postCalls).toBe(1);
+
+      let getCalls = 0;
+      const getClient = new ClusterFailoverClient({
+        endpoints: ["http://node-a:8080", "http://node-b:8080"],
+        fetchImpl: async () => {
+          getCalls++;
+          return new Response("ambiguous", { status: ambiguous4xx });
+        },
+      });
+      let getErr: unknown;
+      try {
+        await getClient.getJson("/status");
+      } catch (e) {
+        getErr = e;
+      }
+      expect(getErr).toBeInstanceOf(ClusterSubmitError);
+      expect((getErr as ClusterSubmitError).definitePreAcceptFailure).toBe(false);
+      expect(getCalls).toBe(2);
     }
     expect(isDefinitePreAcceptFailure(null, 400)).toBe(true);
     expect(isDefinitePreAcceptFailure(null, 422)).toBe(true);

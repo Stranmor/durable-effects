@@ -240,6 +240,13 @@ describe("Workflows — Quiet Hours, Multi-Leg Obligations & Epoch-Fenced Recurr
     expect(t2.state?.manualRunsCompleted).toBe(2);
     expect(t2.state?.lastAuditError).toBeNull();
     expect(alerts).toEqual(["opened", "resolved"]);
+
+    // Replaying an already-completed manual nonce is strictly idempotent (zero double-counting!)
+    const t2Replay = await triggerRecurringJobOnce(ctx, gw, { nonce: "manual-2" });
+    expect(t2Replay.executed).toBe(false);
+    expect(t2Replay.reason).toBe("duplicate_manual_nonce");
+    expect(t2Replay.state?.manualRunsCompleted).toBe(2);
+    expect(t2Replay.state?.failuresTotal).toBe(t2.state?.failuresTotal);
   });
 
   test("runObligationWorkflow: lock-free cancel while sleeping, refusal to cancel once executing, and finalizeChannel verification", async () => {

@@ -53,6 +53,8 @@ export interface RecurringJobState<TChannel extends string = string> {
   readonly alertAfterConsecutiveFailures: number;
   readonly runsCompleted: number;
   readonly manualRunsCompleted: number;
+  /** Bounded set of recently completed manual trigger window keys to keep nonce replay idempotent. */
+  readonly recentManualWindowKeys?: readonly string[];
   readonly consecutiveFailures: number;
   readonly failuresTotal: number;
   readonly alertOpen: boolean;
@@ -197,6 +199,7 @@ export async function scheduleRecurringJob<TChannel extends string = string>(
     alertAfterConsecutiveFailures: Math.max(1, input.alertAfterConsecutiveFailures ?? 2),
     runsCompleted: sameSpec ? existing.runsCompleted : 0,
     manualRunsCompleted: sameSpec ? (existing.manualRunsCompleted ?? 0) : 0,
+    recentManualWindowKeys: sameSpec ? (existing.recentManualWindowKeys ?? []) : [],
     consecutiveFailures: sameSpec ? existing.consecutiveFailures : 0,
     failuresTotal: sameSpec ? existing.failuresTotal : 0,
     alertOpen: sameSpec ? existing.alertOpen : false,
@@ -602,13 +605,24 @@ export async function triggerRecurringJobOnce<TChannel extends string = string>(
   const cleanNonce =
     (opts.nonce ?? defaultNonce).replace(/[^a-zA-Z0-9:_-]/g, "_").slice(0, 64) || defaultNonce;
   const windowKey = `${existing.jobId}:manual:${cleanNonce}`;
+  const seenManualKeys = existing.recentManualWindowKeys ?? [];
+  if (seenManualKeys.includes(windowKey)) {
+    return {
+      executed: false,
+      reason: "duplicate_manual_nonce",
+      windowKey,
+      state: existing,
+    };
+  }
 
   const delta = await executeRecurringAction(ctx, gateway, existing, windowKey);
   const afterIso = new Date(await ctx.nowMs()).toISOString();
+  const nextManualKeys = [...seenManualKeys, windowKey].slice(-64);
 
   const updated: RecurringJobState<TChannel> = {
     ...existing,
     manualRunsCompleted: (existing.manualRunsCompleted ?? 0) + 1,
+    recentManualWindowKeys: nextManualKeys,
     consecutiveFailures: delta.consecutiveFailures,
     failuresTotal: delta.failuresTotal,
     alertOpen: delta.alertOpen,

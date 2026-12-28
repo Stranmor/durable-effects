@@ -208,7 +208,12 @@ export class ExternalEffectsGateway<TChannel extends string = string> {
     this.adapters = opts.adapters;
     this.nowFn = opts.now ?? (() => new Date());
     const rawLease = opts.leaseDurationMs ?? 30_000;
-    this.leaseDurationMs = Number.isFinite(rawLease) && rawLease >= 1 ? Math.floor(rawLease) : 30_000;
+    if (!Number.isFinite(rawLease) || rawLease < 1) {
+      throw new RangeError(
+        `ExternalEffectsGateway leaseDurationMs must be a finite number >= 1 (got ${opts.leaseDurationMs})`,
+      );
+    }
+    this.leaseDurationMs = Math.floor(rawLease);
     this.onAmbiguousHold = opts.onAmbiguousHold;
   }
 
@@ -758,6 +763,27 @@ export class ExternalEffectsGateway<TChannel extends string = string> {
             error: errMsg,
             attemptCount: attemptRec.attemptCount,
           };
+        }
+        if (failedRec.status === "ambiguous_hold") {
+          return {
+            outcome: "ambiguous_hold",
+            idempotencyKey,
+            channel: intent.channel,
+            deliveryClass,
+            alreadyExecuted: false,
+            requiresRepair: true,
+            externalId: failedRec.externalId,
+            externalUrl: failedRec.externalUrl,
+            error: failedRec.lastError ?? errMsg,
+            attemptCount: failedRec.attemptCount,
+            meta: failedRec.meta,
+          };
+        }
+        if (failedRec.status === "in_flight_unknown") {
+          throw new RetryableEffectError(
+            `Ambiguous pre-send outcome on ${intent.channel} (attempt lease was fenced out): ${errMsg}`,
+            { ambiguous: true },
+          );
         }
         throw new RetryableEffectError(`Retryable pre-send error on ${intent.channel}: ${errMsg}`, {
           ambiguous: false,

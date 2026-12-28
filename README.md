@@ -28,16 +28,16 @@ Standard retry loops—and even durable workflow engines—share a classic blind
 ## Architecture at a Glance
 
 ```mermaid
-flowchart LR
-  Caller["Worker /\nAI Agent"] -->|"1. Prepare"| PG[("PG Ledger\nin_flight + lease")]
+flowchart TD
+  Caller["Worker / AI Agent"] -->|"1. Prepare"| PG[("PG Ledger\nin_flight + lease")]
   PG -->|"2. Lease N"| Ext["External API"]
   Ext -->|"ACK"| Confirm["Fenced Commit\n(confirmed)"]
   Ext -.->|"Drop / SIGKILL"| RB{"3. After Lease:\nReadback First"}
-  RB -->|"Found"| Reconciled["confirmed_\nvia_readback"]
+  RB -->|"Found"| Reconciled["confirmed_via_readback"]
   RB -->|"Absent"| CAS["CAS N+1"]
   CAS -.->|"Retry"| Ext
-  RB -->|"Unknown / Strict"| Hold["ambiguous_hold\n+ Alert"]
-  Confirm --> Safe(["0 Duplicate\nExternal Writes"])
+  RB -->|"Unknown / Strict"| Hold["ambiguous_hold + Alert"]
+  Confirm --> Safe(["0 Duplicate External Writes"])
   Reconciled --> Safe
   Hold --> Safe
 ```
@@ -75,18 +75,18 @@ While an active attempt still holds a live lease (`now < leaseExpiresAtIso`), co
 Every release publishes a prebuilt ESM + `.d.ts` tarball, `SHA256SUMS`, and Sigstore/SLSA v1 build provenance attestations on [GitHub Releases](https://github.com/Stranmor/durable-effects/releases):
 
 ```bash
-BASE="https://github.com/Stranmor/durable-effects/releases/download/v1.0.8"
-curl -fsSLO "${BASE}/durable-effects-1.0.8.tgz"
+BASE="https://github.com/Stranmor/durable-effects/releases/download/v1.0.9"
+curl -fsSLO "${BASE}/durable-effects-1.0.9.tgz"
 curl -fsSLO "${BASE}/SHA256SUMS"
 sha256sum -c SHA256SUMS
-gh attestation verify durable-effects-1.0.8.tgz --repo Stranmor/durable-effects
+gh attestation verify durable-effects-1.0.9.tgz --repo Stranmor/durable-effects
 gh attestation verify SHA256SUMS --repo Stranmor/durable-effects
 
 # Node.js (add optional peer `pg` if using `wrapPgPool`)
-npm install ./durable-effects-1.0.8.tgz pg
+npm install ./durable-effects-1.0.9.tgz pg
 
 # Bun (built-in `bun` SQL driver works with `wrapBunSql` without `pg`)
-bun add ./durable-effects-1.0.8.tgz
+bun add ./durable-effects-1.0.9.tgz
 ```
 
 ### Build & Run from Source
@@ -195,13 +195,15 @@ const gateway = new ExternalEffectsGateway<Channel>({
         });
         if (!res.ok) {
           const err: EffectAdapterError = new Error(`HTTP ${res.status}`);
-          const ambiguousClientCodes = new Set([408, 409, 412, 423, 429]);
-          if (res.status >= 400 && res.status < 500 && !ambiguousClientCodes.has(res.status)) {
+          const ambiguous4xx = new Set([408, 409, 412, 423, 429]);
+          const isDefinite4xx =
+            res.status >= 400 && res.status < 500 && !ambiguous4xx.has(res.status);
+          if (isDefinite4xx) {
             // Deterministic 4xx rejection: side effect definitely did not commit.
             err.definiteNotSent = true;
             err.terminal = true;
           }
-          // 5xx, 408/409/412/423/429, or network errors stay ambiguous -> readback first.
+          // 5xx, 408/409/412/423/429, or network errors -> readback first.
           throw err;
         }
         const data = (await res.json()) as { id: string };
@@ -258,7 +260,8 @@ const toolOutcome = await agentEffectsGateway.execute({
   contentSha256: computeCanonicalContentSha256(toolPayload),
   payload: toolPayload,
 });
-// On agent loop replay -> returns `confirmed_cached` immediately (0 duplicate emails).
+// On agent loop replay -> returns `confirmed_cached` immediately
+// with zero duplicate external emails.
 ```
 
 ---

@@ -230,8 +230,12 @@ export class ClusterFailoverClient {
     this.routingStrategy = opts.routingStrategy ?? "primary_first";
     this.perEndpointTimeoutMs = clampTimeoutMs(opts.perEndpointTimeoutMs, 5_000);
     const rawMaxBytes = opts.maxResponseBytes ?? 1_048_576;
-    this.maxResponseBytes =
-      Number.isFinite(rawMaxBytes) && rawMaxBytes >= 1024 ? Math.floor(rawMaxBytes) : 1_048_576;
+    if (!Number.isFinite(rawMaxBytes) || rawMaxBytes < 1024) {
+      throw new RangeError(
+        `ClusterFailoverClient maxResponseBytes must be a finite number >= 1024 (got ${opts.maxResponseBytes})`,
+      );
+    }
+    this.maxResponseBytes = Math.floor(rawMaxBytes);
     this.treat503AsPreAccept = opts.treat503AsPreAccept === true;
     this.fetchImpl = opts.fetchImpl ?? ((url, init) => fetch(url, init));
   }
@@ -376,24 +380,24 @@ export class ClusterFailoverClient {
             () => "",
           )
         ).slice(0, 220);
-        // 4xx (except 408/429) is deterministic rejection on THIS node,
-        // but if an earlier node failed ambiguously (`allDefinitePreAccept === false`),
+        const isPreAccept = isDefinitePreAcceptFailure(null, resp.status, {
+          treat503AsPreAccept: this.treat503AsPreAccept,
+        });
+        // Deterministic client 4xx rejection on THIS node (excludes ambiguous 408/409/412/423/429).
+        // If an earlier node failed ambiguously (`allDefinitePreAccept === false`),
         // preserve `definitePreAcceptFailure: false` so callers fail closed!
-        if (resp.status >= 400 && resp.status < 500 && resp.status !== 408 && resp.status !== 429) {
+        if (resp.status >= 400 && resp.status < 500 && isPreAccept) {
           throw new ClusterSubmitError(`Cluster HTTP ${resp.status} at ${endpoint}${path}: ${bodySnippet}`, {
             definitePreAcceptFailure: allDefinitePreAccept,
             endpointErrors: [...errors, `${endpoint}: HTTP ${resp.status} ${bodySnippet}`],
           });
         }
-        const isPreAccept = isDefinitePreAcceptFailure(null, resp.status, {
-          treat503AsPreAccept: this.treat503AsPreAccept,
-        });
         if (!isPreAccept) {
           allDefinitePreAccept = false;
         }
         errors.push(`${endpoint}: HTTP ${resp.status} ${bodySnippet}`);
         if (!isReadOnlyMethod && !isPreAccept) {
-          // Ambiguous non-2xx outcome (502/504/500/408/429, or 503 without treat503AsPreAccept):
+          // Ambiguous non-2xx outcome (502/504/500/408/409/412/423/429, or 503 without treat503AsPreAccept):
           // fail closed immediately for mutating requests instead of blindly re-POSTing to another node.
           throw new ClusterSubmitError(
             `Cluster HTTP ${resp.status} at ${endpoint}${path}: ${bodySnippet}`,
