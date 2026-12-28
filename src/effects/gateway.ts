@@ -286,6 +286,15 @@ export class ExternalEffectsGateway<TChannel extends string = string> {
 
     const existing = await this.ledger.get(idempotencyKey);
     if (existing) {
+      if (
+        existing.scope !== intent.scope ||
+        existing.entityId !== intent.entityId ||
+        existing.channel !== intent.channel
+      ) {
+        throw new Error(
+          `Fail-closed: idempotency key "${idempotencyKey}" already bound to (${existing.scope}, ${existing.channel}, ${existing.entityId}), refusing mismatched (${intent.scope}, ${intent.channel}, ${intent.entityId})`,
+        );
+      }
       if (existing.contentSha256 !== intent.contentSha256) {
         throw new Error(
           `Fail-closed: idempotency key "${idempotencyKey}" already bound to contentSha256=${existing.contentSha256}, refusing mismatched=${intent.contentSha256}`,

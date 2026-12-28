@@ -14,7 +14,7 @@ body:
     id: repro
     attributes:
       label: Minimal reproduction (or DST seed)
-      description: Steps, minimal code snippet, or exact `durable-effects dst --seed ...` command.
+      description: Steps, minimal code snippet, or exact `durable-effects dst --start-seed ...` command.
     validations:
       required: true
   - type: input

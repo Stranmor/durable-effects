@@ -26,12 +26,30 @@ describe("PostgresEffectLedger — SQL contract & live PostgreSQL integration", 
     expect(() => new PostgresEffectLedger(noop, { tableName: "bad-name!", allowInTest: true })).toThrow(
       "Invalid PostgreSQL table identifier",
     );
-    expect(() => new PostgresEffectLedger(noop, { schema: "select", allowInTest: true })).toThrow(
-      "Invalid PostgreSQL schema identifier",
-    );
-    expect(() => new PostgresEffectLedger(noop, { tableName: "order", allowInTest: true })).toThrow(
-      "Invalid PostgreSQL table identifier",
-    );
+    for (const reserved of [
+      "select",
+      "order",
+      "join",
+      "cross",
+      "outer",
+      "inner",
+      "full",
+      "natural",
+      "like",
+      "ilike",
+      "concurrently",
+      "current_schema",
+      "authorization",
+      "binary",
+      "freeze",
+    ]) {
+      expect(() => new PostgresEffectLedger(noop, { schema: reserved, allowInTest: true })).toThrow(
+        "Invalid PostgreSQL schema identifier",
+      );
+      expect(() => new PostgresEffectLedger(noop, { tableName: reserved, allowInTest: true })).toThrow(
+        "Invalid PostgreSQL table identifier",
+      );
+    }
     const longTableA = `${"a".repeat(50)}_alpha_12345`;
     const longTableB = `${"a".repeat(50)}_bravo_67890`;
     const validA = new PostgresEffectLedger(noop, {

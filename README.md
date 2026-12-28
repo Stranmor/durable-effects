@@ -44,7 +44,7 @@ flowchart LR
 
 | Module | Path | What It Guarantees |
 |---|---|---|
-| **External Effects Gateway & Ledger** | `src/effects/` | Persists `in_flight_unknown` + active execution lease (`lease_expires_at`, anchored to PostgreSQL `clock_timestamp()` by default to eliminate multi-host worker clock skew) via `INSERT ... ON CONFLICT DO NOTHING` *before* network I/O; blocks overlapping concurrent workers during live leases; enforces readback-first recovery, lease-guarded CAS takeover (`expectedAttemptCount`), attempt-fenced completion writes, `confirmed` immutability across all ledger methods, collision-free keys, at-least-once retryable `onAmbiguousHold` (`hold_notified` on `ambiguous_hold` rows only), case-normalized `contentSha256`, and fail-closed `deliveryClass` binding. Runtime-agnostic `SqlExecutor` (`wrapBunSql`, `wrapPgPool`). |
+| **External Effects Gateway & Ledger** | `src/effects/` | Persists `in_flight_unknown` + DB-clock `lease_expires_at` via `INSERT ... ON CONFLICT DO NOTHING` *before* network I/O; blocks concurrent workers during live leases; enforces readback-first recovery, attempt-fenced CAS, `confirmed` immutability, `(scope, entityId, channel, contentSha256, deliveryClass)` key binding, and at-least-once `onAmbiguousHold`. Runtime-agnostic `SqlExecutor` (`wrapBunSql`, `wrapPgPool`). |
 | **Pure Durable Workflows** | `src/workflows/` | `runObligationWorkflow` (multi-leg delivery with per-leg payload-bound `contentSha256`, lock-free `scheduleWakeup` cancellation, configurable `isCancellationError`, and verified `finalizing` barrier), `evaluateQuietHours` (fixed-offset timezone window math), and `RecurringJob` (cronless epoch-fenced scheduler with monotonic `generation`, monotonic window high-water mark rejecting delayed out-of-order ticks, and replay-safe `ctx.runStep()` wrapping for tasks, audits, and alerts). |
 | **Typed Contract Registry** | `src/contracts/` | Zod-validated event/obligation router with compile-time exhaustive handler checks (`ExhaustiveContractHandlers` + `assertNever`) and explicit `tombstones` blocking retired legacy queues. |
 | **L4 HTTP/2 Failover Proxy & Client** | `src/transport/` | Transparent TCP/h2c proxy with real HTTP/2 `GET /_healthz` readiness probing (catches frozen event loops with open TCP sockets), symmetric race-safe 3-tier circuit breaker (`mergeProbeResult`), TCP keep-alive & idle timeouts, connection backpressure, and `ClusterFailoverClient` preserving `definitePreAcceptFailure` (failing closed on `502`/`503`/`504`/timeouts — with opt-in `treat503AsPreAccept` — and on post-`200 OK` body failures for mutating requests, never blindly re-POSTing). |
@@ -75,18 +75,18 @@ While an active attempt still holds a live lease (`now < leaseExpiresAtIso`), co
 Every release publishes a prebuilt ESM + `.d.ts` tarball, `SHA256SUMS`, and Sigstore/SLSA v1 build provenance attestations on [GitHub Releases](https://github.com/Stranmor/durable-effects/releases):
 
 ```bash
-BASE="https://github.com/Stranmor/durable-effects/releases/download/v1.0.5"
-curl -fsSLO "${BASE}/durable-effects-1.0.5.tgz"
+BASE="https://github.com/Stranmor/durable-effects/releases/download/v1.0.6"
+curl -fsSLO "${BASE}/durable-effects-1.0.6.tgz"
 curl -fsSLO "${BASE}/SHA256SUMS"
 sha256sum -c SHA256SUMS
-gh attestation verify durable-effects-1.0.5.tgz --repo Stranmor/durable-effects
+gh attestation verify durable-effects-1.0.6.tgz --repo Stranmor/durable-effects
 gh attestation verify SHA256SUMS --repo Stranmor/durable-effects
 
 # Node.js (add optional peer `pg` if using `wrapPgPool`)
-npm install ./durable-effects-1.0.5.tgz pg
+npm install ./durable-effects-1.0.6.tgz pg
 
 # Bun (built-in `bun` SQL driver works with `wrapBunSql` without `pg`)
-bun add ./durable-effects-1.0.5.tgz
+bun add ./durable-effects-1.0.6.tgz
 ```
 
 ### Build & Run from Source
@@ -156,7 +156,7 @@ Every run asserts **2 continuous per-tick invariants** (zero duplicate external 
 ### 1. Payment / Webhook Gateway on PostgreSQL
 
 ```ts
-import { Pool } from "pg"; // or `import { SQL } from "bun"` with `wrapBunSql`
+import { Pool } from "pg"; // or import { SQL } from "bun" with wrapBunSql
 import {
   ExternalEffectsGateway,
   PostgresEffectLedger,

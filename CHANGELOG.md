@@ -4,6 +4,15 @@ All notable changes to `durable-effects` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and semantic versioning.
 
+## [1.0.6] - 2026-12-28
+
+### Fixed
+
+- **Strict fail-closed mutating failover (`src/transport/cluster-client.ts`):** `ClusterFailoverClient` now stops immediately on the first ambiguous mutating failure (`502`, `504`, `500`, `408`, `429`, `503` unless `treat503AsPreAccept: true`, or ambiguous network/timeout error) instead of re-POSTing to remaining endpoints, while preserving automatic failover for definite pre-accept errors (`ECONNREFUSED`/`ENOTFOUND`/opt-in `503`) and all read-only `GET` requests.
+- **Full `(scope, entityId, channel)` binding on caller-supplied `idempotencyKey` (`src/effects/gateway.ts`, `src/effects/ledger.ts`):** Both `ExternalEffectsGateway` and both ledgers (`InMemoryEffectLedger`, `PostgresEffectLedger`) now verify `scope`, `entityId`, and `channel` alongside `contentSha256` and `deliveryClass`, preventing cross-tenant/cross-channel cache leaks when callers supply custom keys.
+- **Complete PostgreSQL 17 reserved keyword set & `InMemoryEffectLedger` lease validation parity (`src/effects/ledger.ts`):** Expanded `PG_RESERVED_IDENTIFIERS` to all PostgreSQL 17 reserved keywords (`join`, `cross`, `outer`, `inner`, `full`, `natural`, `like`, `ilike`, `concurrently`, `current_schema`, `authorization`, `binary`, `freeze`, etc.), and aligned `InMemoryEffectLedger.beginAttempt()` to throw `RangeError` on non-positive/non-finite `leaseDurationMs` matching `PostgresEffectLedger`.
+- **Issue template & README polish (`.github/ISSUE_TEMPLATE/bug_report.yml`, `README.md`, `SECURITY.md`):** Updated the bug report template flag from `--seed` to `--start-seed`, removed raw Markdown backticks inside the TypeScript code example comment, and tightened the Architecture overview table.
+
 ## [1.0.5] - 2026-12-28
 
 ### Fixed

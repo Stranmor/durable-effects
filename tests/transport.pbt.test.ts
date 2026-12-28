@@ -413,7 +413,7 @@ describe("Transport — L4 HTTP/2 Mesh Proxy & Multi-Node Failover Client", () =
     }
   });
 
-  test("PBT: ClusterFailoverClient handles mixed ECONNREFUSED/502/503/504/timeout faults, fails closed on 502/503/504 by default (with opt-in 503), and protects idempotency-key", async () => {
+  test("PBT: ClusterFailoverClient fails over read-only GETs across all faults, fails closed immediately on ambiguous mutating POSTs (502/503/504/timeout), and protects idempotency-key", async () => {
     const endpoints = ["http://node-a:8080", "http://node-b:8080", "http://node-c:8080"];
     type NodeFault = "ok" | "econnrefused" | "http_502" | "http_503" | "http_504" | "timeout";
 
@@ -431,43 +431,49 @@ describe("Transport — L4 HTTP/2 Mesh Proxy & Multi-Node Failover Client", () =
         ),
         fc.stringMatching(/^[a-z0-9:_-]{6,24}$/),
         async (faults, idemKey) => {
+          const makeFetch = (hits: string[], seenHeaders: string[]) => async (url: string, init?: RequestInit) => {
+            hits.push(url);
+            const idx = endpoints.findIndex((ep) => url.startsWith(ep));
+            const headers = init?.headers as Record<string, string> | undefined;
+            if (headers?.["idempotency-key"]) seenHeaders.push(headers["idempotency-key"]);
+            const f = faults[idx]!;
+            if (f === "econnrefused") throw new Error("ECONNREFUSED");
+            if (f === "timeout") throw new Error("timeout_500ms");
+            if (f === "http_502") return new Response("Bad Gateway", { status: 502 });
+            if (f === "http_503") return new Response("Unavailable", { status: 503 });
+            if (f === "http_504") return new Response("Gateway Timeout", { status: 504 });
+            return new Response(JSON.stringify({ id: `inv_${idx}` }), {
+              status: 200,
+              headers: { "content-type": "application/json" },
+            });
+          };
+
+          // 1. Mutating POST: fails over ONLY past definite pre-accept failures (ECONNREFUSED),
+          // and stops immediately (never re-POSTing to later nodes) on the first ambiguous 502/503/504/timeout!
+          const postHits: string[] = [];
           const seenHeaders: string[] = [];
-          const client = new ClusterFailoverClient({
+          const postClient = new ClusterFailoverClient({
             endpoints,
             perEndpointTimeoutMs: 500,
-            fetchImpl: async (url, init) => {
-              const idx = endpoints.findIndex((ep) => url.startsWith(ep));
-              const headers = init?.headers as Record<string, string> | undefined;
-              if (headers?.["idempotency-key"]) seenHeaders.push(headers["idempotency-key"]);
-              const f = faults[idx]!;
-              if (f === "econnrefused") throw new Error("ECONNREFUSED");
-              if (f === "timeout") throw new Error("timeout_500ms");
-              if (f === "http_502") return new Response("Bad Gateway", { status: 502 });
-              if (f === "http_503") return new Response("Unavailable", { status: 503 });
-              if (f === "http_504") return new Response("Gateway Timeout", { status: 504 });
-              return new Response(JSON.stringify({ id: `inv_${idx}` }), {
-                status: 200,
-                headers: { "content-type": "application/json" },
-              });
-            },
+            fetchImpl: makeFetch(postHits, seenHeaders),
           });
-
-          const firstOk = faults.indexOf("ok");
-          if (firstOk >= 0) {
-            const res = await client.postIdempotent<{ id: string }>({
+          const firstNonPreAccept = faults.findIndex((f) => f !== "econnrefused");
+          if (firstNonPreAccept >= 0 && faults[firstNonPreAccept] === "ok") {
+            const res = await postClient.postIdempotent<{ id: string }>({
               path: "/effects/submit",
               payload: { ok: true },
               idempotencyKey: idemKey,
               // Attempt to spoof idempotency-key in custom headers MUST be ignored
               headers: { "Idempotency-Key": "spoofed", "x-trace": "1" },
             });
-            expect(res.endpointUsed).toBe(endpoints[firstOk]!);
-            expect(res.data.id).toBe(`inv_${firstOk}`);
+            expect(res.endpointUsed).toBe(endpoints[firstNonPreAccept]!);
+            expect(res.data.id).toBe(`inv_${firstNonPreAccept}`);
+            expect(postHits.length).toBe(firstNonPreAccept + 1);
             expect(seenHeaders.every((h) => h === idemKey)).toBe(true);
           } else {
             let caught: unknown;
             try {
-              await client.postIdempotent({
+              await postClient.postIdempotent({
                 path: "/effects/submit",
                 payload: { ok: true },
                 idempotencyKey: idemKey,
@@ -476,21 +482,53 @@ describe("Transport — L4 HTTP/2 Mesh Proxy & Multi-Node Failover Client", () =
               caught = e;
             }
             expect(caught).toBeInstanceOf(ClusterSubmitError);
-            const hasAmbiguous = faults.some(
-              (f) => f === "http_502" || f === "http_503" || f === "http_504" || f === "timeout",
-            );
-            expect((caught as ClusterSubmitError).definitePreAcceptFailure).toBe(!hasAmbiguous);
+            if (firstNonPreAccept >= 0) {
+              // Stopped at the exact first ambiguous node — NEVER re-POSTed to remaining endpoints!
+              expect(postHits.length).toBe(firstNonPreAccept + 1);
+              expect((caught as ClusterSubmitError).definitePreAcceptFailure).toBe(false);
+            } else {
+              // All 3 endpoints were ECONNREFUSED -> tried all 3 and confirmed definitePreAcceptFailure === true
+              expect(postHits.length).toBe(3);
+              expect((caught as ClusterSubmitError).definitePreAcceptFailure).toBe(true);
+            }
+          }
+
+          // 2. Read-only GET: safely fails over past every fault until the first `ok` node
+          const getHits: string[] = [];
+          const getClient = new ClusterFailoverClient({
+            endpoints,
+            perEndpointTimeoutMs: 500,
+            fetchImpl: makeFetch(getHits, []),
+          });
+          const firstOk = faults.indexOf("ok");
+          if (firstOk >= 0) {
+            const res = await getClient.getJson<{ id: string }>("/effects/status");
+            expect(res.endpointUsed).toBe(endpoints[firstOk]!);
+            expect(res.data.id).toBe(`inv_${firstOk}`);
+          } else {
+            let caughtGet: unknown;
+            try {
+              await getClient.getJson("/effects/status");
+            } catch (e) {
+              caughtGet = e;
+            }
+            expect(caughtGet).toBeInstanceOf(ClusterSubmitError);
+            expect(getHits.length).toBe(3);
           }
         },
       ),
       { numRuns: 90 },
     );
 
-    // Explicit opt-in treat503AsPreAccept: true classifies pure 503 failures as definitePreAcceptFailure: true
+    // Explicit opt-in treat503AsPreAccept: true allows failing over past 503 on node-a to node-b
+    const optIn503Hits: string[] = [];
     const optIn503Client = new ClusterFailoverClient({
       endpoints: ["http://node-a:8080", "http://node-b:8080"],
       treat503AsPreAccept: true,
-      fetchImpl: async () => new Response("Service Unavailable", { status: 503 }),
+      fetchImpl: async (url) => {
+        optIn503Hits.push(url);
+        return new Response("Service Unavailable", { status: 503 });
+      },
     });
     let caughtOptIn503: unknown;
     try {
@@ -500,8 +538,31 @@ describe("Transport — L4 HTTP/2 Mesh Proxy & Multi-Node Failover Client", () =
     }
     expect(caughtOptIn503).toBeInstanceOf(ClusterSubmitError);
     expect((caughtOptIn503 as ClusterSubmitError).definitePreAcceptFailure).toBe(true);
+    expect(optIn503Hits).toEqual(["http://node-a:8080/submit", "http://node-b:8080/submit"]);
 
-    // Ambiguous 502 on node-a followed by deterministic 400 on node-b MUST preserve definitePreAcceptFailure === false
+    // Default behavior (treat503AsPreAccept=false): 502, 503, 504, and timeout on node-a NEVER re-POST to node-b
+    for (const status of [502, 503, 504] as const) {
+      const hits: string[] = [];
+      const failClosedClient = new ClusterFailoverClient({
+        endpoints: ["http://node-a:8080", "http://node-b:8080"],
+        fetchImpl: async (url) => {
+          hits.push(url);
+          if (url.includes("node-a")) return new Response(`HTTP ${status}`, { status });
+          return new Response(JSON.stringify({ ok: true }), { status: 200 });
+        },
+      });
+      let caught: unknown;
+      try {
+        await failClosedClient.postIdempotent({ path: "/submit", payload: {}, idempotencyKey: `k-${status}` });
+      } catch (e) {
+        caught = e;
+      }
+      expect(caught).toBeInstanceOf(ClusterSubmitError);
+      expect((caught as ClusterSubmitError).definitePreAcceptFailure).toBe(false);
+      expect(hits).toEqual(["http://node-a:8080/submit"]);
+    }
+
+    // Ambiguous 502 on node-a followed by deterministic 400 on node-b (for read-only GET) MUST preserve definitePreAcceptFailure === false
     const ambig502Then400 = new ClusterFailoverClient({
       endpoints: ["http://node-a:8080", "http://node-b:8080"],
       fetchImpl: async (url) => {
@@ -511,7 +572,7 @@ describe("Transport — L4 HTTP/2 Mesh Proxy & Multi-Node Failover Client", () =
     });
     let caught502: unknown;
     try {
-      await ambig502Then400.postIdempotent({ path: "/submit", payload: {}, idempotencyKey: "k1" });
+      await ambig502Then400.getJson("/status");
     } catch (e) {
       caught502 = e;
     }

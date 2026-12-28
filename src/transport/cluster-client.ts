@@ -363,19 +363,45 @@ export class ClusterFailoverClient {
             endpointErrors: [...errors, `${endpoint}: HTTP ${resp.status} ${bodySnippet}`],
           });
         }
-        if (!isDefinitePreAcceptFailure(null, resp.status, { treat503AsPreAccept: this.treat503AsPreAccept })) {
+        const isPreAccept = isDefinitePreAcceptFailure(null, resp.status, {
+          treat503AsPreAccept: this.treat503AsPreAccept,
+        });
+        if (!isPreAccept) {
           allDefinitePreAccept = false;
         }
         errors.push(`${endpoint}: HTTP ${resp.status} ${bodySnippet}`);
+        if (!isReadOnlyMethod && !isPreAccept) {
+          // Ambiguous non-2xx outcome (502/504/500/408/429, or 503 without treat503AsPreAccept):
+          // fail closed immediately for mutating requests instead of blindly re-POSTing to another node.
+          throw new ClusterSubmitError(
+            `Cluster HTTP ${resp.status} at ${endpoint}${path}: ${bodySnippet}`,
+            {
+              definitePreAcceptFailure: false,
+              endpointErrors: [...errors],
+            },
+          );
+        }
       } catch (err) {
         if (err instanceof ClusterSubmitError) {
           throw err;
         }
-        if (!isDefinitePreAcceptFailure(err)) {
+        const isPreAccept = isDefinitePreAcceptFailure(err);
+        if (!isPreAccept) {
           allDefinitePreAccept = false;
         }
         const msg = err instanceof Error ? err.message : String(err);
         errors.push(`${endpoint}: ${msg.slice(0, 180)}`);
+        if (!isReadOnlyMethod && !isPreAccept) {
+          // Ambiguous transport/timeout failure on a mutating request: fail closed immediately
+          // so callers reconcile via readback rather than silently re-POSTing to another node.
+          throw new ClusterSubmitError(
+            `Ambiguous cluster failure at ${endpoint}${path}: ${msg.slice(0, 180)}`,
+            {
+              definitePreAcceptFailure: false,
+              endpointErrors: [...errors],
+            },
+          );
+        }
       } finally {
         clearTimeout(timer);
       }

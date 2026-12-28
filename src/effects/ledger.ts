@@ -109,6 +109,15 @@ export class InMemoryEffectLedger<TChannel extends string = string>
   }): Promise<BeginAttemptResult<TChannel>> {
     const existing = this.records.get(input.idempotencyKey);
     if (existing) {
+      if (
+        existing.scope !== input.scope ||
+        existing.entityId !== input.entityId ||
+        existing.channel !== input.channel
+      ) {
+        throw new Error(
+          `Fail-closed: Effect idempotency key "${input.idempotencyKey}" already bound to (${existing.scope}, ${existing.channel}, ${existing.entityId}), refusing mismatched (${input.scope}, ${input.channel}, ${input.entityId})`,
+        );
+      }
       if (existing.contentSha256 !== input.contentSha256) {
         throw new Error(
           `Fail-closed: Effect idempotency key collision with mismatched contentSha256 (${input.idempotencyKey}: stored=${existing.contentSha256} vs incoming=${input.contentSha256})`,
@@ -140,6 +149,11 @@ export class InMemoryEffectLedger<TChannel extends string = string>
       }
     }
 
+    if (input.leaseDurationMs !== undefined) {
+      if (!Number.isFinite(input.leaseDurationMs) || input.leaseDurationMs <= 0) {
+        throw new RangeError(`Invalid leaseDurationMs: ${input.leaseDurationMs}`);
+      }
+    }
     const computedLeaseIso =
       input.leaseExpiresAtIso ??
       (input.leaseDurationMs !== undefined
@@ -424,6 +438,8 @@ function mapPgRow<TChannel extends string>(row: Record<string, unknown>): Effect
 }
 
 const VALID_PG_IDENT = /^[a-z_][a-z0-9_]{0,62}$/;
+// Complete PostgreSQL 17 reserved keyword set (both "reserved" and
+// "reserved (can be function or type)" from PostgreSQL SQL Key Words docs).
 const PG_RESERVED_IDENTIFIERS = new Set([
   "all",
   "analyse",
@@ -434,17 +450,23 @@ const PG_RESERVED_IDENTIFIERS = new Set([
   "as",
   "asc",
   "asymmetric",
+  "authorization",
+  "binary",
   "both",
   "case",
   "cast",
   "check",
   "collate",
+  "collation",
   "column",
+  "concurrently",
   "constraint",
   "create",
+  "cross",
   "current_catalog",
   "current_date",
   "current_role",
+  "current_schema",
   "current_time",
   "current_timestamp",
   "current_user",
@@ -460,36 +482,52 @@ const PG_RESERVED_IDENTIFIERS = new Set([
   "fetch",
   "for",
   "foreign",
+  "freeze",
   "from",
+  "full",
   "grant",
   "group",
   "having",
+  "ilike",
   "in",
   "initially",
+  "inner",
   "intersect",
   "into",
+  "is",
+  "isnull",
+  "join",
   "lateral",
   "leading",
+  "left",
+  "like",
   "limit",
   "localtime",
   "localtimestamp",
+  "natural",
   "not",
+  "notnull",
   "null",
   "offset",
   "on",
   "only",
   "or",
   "order",
+  "outer",
+  "overlaps",
   "placing",
   "primary",
   "references",
   "returning",
+  "right",
   "select",
   "session_user",
+  "similar",
   "some",
   "symmetric",
   "system_user",
   "table",
+  "tablesample",
   "then",
   "to",
   "trailing",
@@ -499,6 +537,7 @@ const PG_RESERVED_IDENTIFIERS = new Set([
   "user",
   "using",
   "variadic",
+  "verbose",
   "when",
   "where",
   "window",
@@ -769,10 +808,19 @@ export class PostgresEffectLedger<TChannel extends string = string>
       return { acquired: true, record: mapPgRow<TChannel>(inserted[0]!) };
     }
 
-    // 2. Row already exists — verify content hash & deliveryClass strictly fail-closed before any CAS transition.
+    // 2. Row already exists — verify scope, entityId, channel, contentSha256 & deliveryClass strictly fail-closed before any CAS transition.
     const existing = await this.get(input.idempotencyKey);
     if (!existing) {
       throw new Error(`beginAttempt race: row disappeared for ${input.idempotencyKey}`);
+    }
+    if (
+      existing.scope !== input.scope ||
+      existing.entityId !== input.entityId ||
+      existing.channel !== input.channel
+    ) {
+      throw new Error(
+        `Fail-closed: Effect idempotency key "${input.idempotencyKey}" already bound to (${existing.scope}, ${existing.channel}, ${existing.entityId}), refusing mismatched (${input.scope}, ${input.channel}, ${input.entityId})`,
+      );
     }
     if (existing.contentSha256 !== input.contentSha256) {
       throw new Error(

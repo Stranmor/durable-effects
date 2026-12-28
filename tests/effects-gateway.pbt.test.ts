@@ -1187,4 +1187,109 @@ describe("ExternalEffectsGateway — PBT, lease concurrency, fencing & fail-clos
     expect(out.externalId).toBe("wh_raced_confirm");
     expect(writes).toBe(0);
   });
+
+  test("Caller-supplied idempotencyKey enforces full (scope, entityId, channel) binding and InMemoryEffectLedger validates leaseDurationMs", async () => {
+    const ledger = new InMemoryEffectLedger<TestChannel>();
+    const payload = { amountCents: 1200 };
+    const contentSha256 = computeCanonicalContentSha256(payload);
+
+    // Invalid leaseDurationMs fails closed with RangeError (parity with PostgresEffectLedger)
+    for (const badLease of [0, -10, Number.NaN, Number.POSITIVE_INFINITY]) {
+      await expect(
+        ledger.beginAttempt({
+          idempotencyKey: `bad-lease-${String(badLease)}`,
+          scope: "tenant-a",
+          entityId: "order-1",
+          channel: "webhook",
+          deliveryClass: "readback_verified",
+          contentSha256,
+          nowIso: "2026-06-01T10:00:00.000Z",
+          leaseDurationMs: badLease,
+        }),
+      ).rejects.toThrow(RangeError);
+    }
+
+    const gateway = new ExternalEffectsGateway<TestChannel>({
+      ledger,
+      now: () => new Date("2026-06-01T10:00:00.000Z"),
+      adapters: {
+        webhook: {
+          channel: "webhook",
+          deliveryClass: "readback_verified",
+          execute: async () => ({
+            externalId: "ext_tenant_A",
+            externalUrl: "https://a.example/secret",
+          }),
+          readback: async () => ({ found: false, definitive: true }),
+        },
+        notification: {
+          channel: "notification",
+          deliveryClass: "readback_verified",
+          execute: async () => ({ externalId: "ext_notif", externalUrl: null }),
+          readback: async () => ({ found: false, definitive: true }),
+        },
+      },
+    });
+
+    const aRes = await gateway.execute({
+      idempotencyKey: "custom:shared-key",
+      scope: "tenant-a",
+      entityId: "order-1",
+      channel: "webhook",
+      contentSha256,
+      payload,
+    });
+    expect(aRes.outcome).toBe("confirmed_fresh");
+    expect(aRes.externalId).toBe("ext_tenant_A");
+
+    // Different scope with identical custom key & payload MUST fail closed (never leak tenant A's receipt)
+    await expect(
+      gateway.execute({
+        idempotencyKey: "custom:shared-key",
+        scope: "tenant-b",
+        entityId: "order-1",
+        channel: "webhook",
+        contentSha256,
+        payload,
+      }),
+    ).rejects.toThrow("already bound to");
+
+    // Different entityId MUST fail closed
+    await expect(
+      gateway.execute({
+        idempotencyKey: "custom:shared-key",
+        scope: "tenant-a",
+        entityId: "order-2",
+        channel: "webhook",
+        contentSha256,
+        payload,
+      }),
+    ).rejects.toThrow("already bound to");
+
+    // Different channel MUST fail closed (even with same deliveryClass)
+    await expect(
+      gateway.execute({
+        idempotencyKey: "custom:shared-key",
+        scope: "tenant-a",
+        entityId: "order-1",
+        channel: "notification",
+        contentSha256,
+        payload,
+      }),
+    ).rejects.toThrow("already bound to");
+
+    // Direct ledger beginAttempt also rejects cross-scope reuse
+    await expect(
+      ledger.beginAttempt({
+        idempotencyKey: "custom:shared-key",
+        scope: "tenant-b",
+        entityId: "order-1",
+        channel: "webhook",
+        deliveryClass: "readback_verified",
+        contentSha256,
+        nowIso: "2026-06-01T10:01:00.000Z",
+        leaseDurationMs: 10_000,
+      }),
+    ).rejects.toThrow("already bound to");
+  });
 });
