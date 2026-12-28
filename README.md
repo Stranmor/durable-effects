@@ -66,6 +66,19 @@ While an active attempt still holds a live lease (`now < leaseExpiresAtIso`), co
 
 ## Quick Start
 
+### Install from Release Tarball (Node.js `>= 20` / Bun `>= 1.2`)
+
+Every release publishes a prebuilt ESM + `.d.ts` tarball and `SHA256SUMS` on [GitHub Releases](https://github.com/Stranmor/durable-effects/releases):
+
+```bash
+curl -fsSLO https://github.com/Stranmor/durable-effects/releases/download/v1.0.0/durable-effects-1.0.0.tgz
+curl -fsSLO https://github.com/Stranmor/durable-effects/releases/download/v1.0.0/SHA256SUMS
+sha256sum -c SHA256SUMS
+npm install ./durable-effects-1.0.0.tgz   # or: bun add ./durable-effects-1.0.0.tgz
+```
+
+### Build & Run from Source
+
 Requires [Bun](https://bun.sh) (`>= 1.2`) for running the test suite, and ships a standard ESM + `.d.ts` build (`dist/`) verified on **Node.js `>= 20`** (`wrapPgPool` for `node-postgres`).
 
 ```bash
