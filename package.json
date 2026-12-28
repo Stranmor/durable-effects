@@ -1,0 +1,84 @@
+{
+  "name": "durable-effects",
+  "version": "1.0.0",
+  "description": "Two-phase external effects gateway with lease-guarded readback-first reconciliation, cronless epoch-fenced scheduler, L4 HTTP/2 failover proxy, and deterministic chaos simulation (DST).",
+  "author": "Stranmor",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Stranmor/durable-effects.git"
+  },
+  "homepage": "https://github.com/Stranmor/durable-effects#readme",
+  "bugs": {
+    "url": "https://github.com/Stranmor/durable-effects/issues"
+  },
+  "type": "module",
+  "engines": {
+    "bun": ">=1.2.0",
+    "node": ">=20.0.0"
+  },
+  "files": [
+    "dist",
+    "LICENSE",
+    "README.md",
+    "ARCHITECTURE.md"
+  ],
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./effects": {
+      "types": "./dist/effects/index.d.ts",
+      "default": "./dist/effects/index.js"
+    },
+    "./workflows": {
+      "types": "./dist/workflows/index.d.ts",
+      "default": "./dist/workflows/index.js"
+    },
+    "./contracts": {
+      "types": "./dist/contracts/index.d.ts",
+      "default": "./dist/contracts/index.js"
+    },
+    "./transport": {
+      "types": "./dist/transport/index.d.ts",
+      "default": "./dist/transport/index.js"
+    },
+    "./dst": {
+      "types": "./dist/dst/index.d.ts",
+      "default": "./dist/dst/index.js"
+    }
+  },
+  "bin": {
+    "durable-effects": "./dist/cli.js"
+  },
+  "keywords": [
+    "durable-execution",
+    "idempotency",
+    "outbox",
+    "readback",
+    "deterministic-simulation-testing",
+    "chaos-engineering",
+    "postgresql",
+    "ai-agents",
+    "distributed-systems",
+    "typescript"
+  ],
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "build": "tsc -p tsconfig.build.json",
+    "prepublishOnly": "bun run typecheck && bun run build",
+    "test": "bun test",
+    "dst": "bun src/cli.ts dst --seeds 50 --days 30 --brutal --verify-replay",
+    "demo": "bun examples/payment-and-webhook.ts"
+  },
+  "dependencies": {
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@types/bun": "^1.5.0",
+    "@types/node": "^26.6.12",
+    "fast-check": "^5.0.1",
+    "typescript": "^7.1.2"
+  }
+}

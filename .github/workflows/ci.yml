@@ -1,0 +1,61 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_USER: durable_test
+          POSTGRES_HOST_AUTH_METHOD: trust
+          POSTGRES_DB: durable_test_db
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U durable_test -d durable_test_db"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.5.0"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install dependencies
+        run: bun install --frozen-lockfile
+
+      - name: Strict TypeScript check & ESM build
+        run: bun run typecheck && bun run build
+
+      - name: Node.js ESM smoke check (dist/cli.js)
+        run: node dist/cli.js dst --seeds 5 --days 10 --brutal --verify-replay
+
+      - name: Unit, PBT, Chaos & Live PostgreSQL Integration Tests
+        env:
+          TEST_DATABASE_URL: postgres://durable_test@127.0.0.1:5432/durable_test_db
+        run: bun test
+
+      - name: Runnable Example Smoke Check
+        run: bun run demo
+
+      - name: Brutal Chaos DST (1,500 virtual days + bit-for-bit replay)
+        run: bun run dst

@@ -1,0 +1,556 @@
+import { describe, expect, test } from "bun:test";
+import * as fc from "fast-check";
+import {
+  ExternalEffectsGateway,
+  InMemoryEffectLedger,
+  computeCanonicalContentSha256,
+  type EffectAdapterError,
+} from "../src/effects/index.ts";
+import {
+  cancelObligation,
+  computeNextWindowTargetMs,
+  computeRecurringWindowKey,
+  evaluateQuietHours,
+  getOffsetDateParts,
+  isHourInQuietWindow,
+  pauseRecurringJob,
+  resumeRecurringJob,
+  runObligationWorkflow,
+  runRecurringJobTick,
+  scheduleRecurringJob,
+  triggerRecurringJobOnce,
+  type DurableExecutionContext,
+  type ObligationInput,
+  type RecurringJobContext,
+} from "../src/workflows/index.ts";
+
+describe("Workflows — Quiet Hours, Multi-Leg Obligations & Epoch-Fenced Recurring Scheduler", () => {
+  test("PBT: evaluateQuietHours guarantees strict forward progress, legal release hour, and 24/7 bypass across all UTC offsets and release times", async () => {
+    await fc.assert(
+      fc.property(
+        fc.integer({ min: Date.UTC(2025, 0, 1), max: Date.UTC(2028, 0, 1) }),
+        fc.integer({ min: -720, max: 840 }),
+        fc.integer({ min: 0, max: 23 }),
+        fc.integer({ min: 0, max: 23 }),
+        fc.integer({ min: 0, max: 59 }),
+        fc.constantFrom<"respect_window" | "bypass_24x7">("respect_window", "bypass_24x7"),
+        (nowMs, utcOffsetMinutes, startHour, endHour, releaseMinute, audience) => {
+          const releaseTimeHHMM = `${String(endHour).padStart(2, "0")}:${String(releaseMinute).padStart(2, "0")}`;
+          const decision = evaluateQuietHours({
+            nowMs,
+            audience,
+            utcOffsetMinutes,
+            quietStartHour: startHour,
+            quietEndHour: endHour,
+            releaseTimeHHMM,
+          });
+          if (audience === "bypass_24x7" || startHour === endHour) {
+            expect(decision.inQuietHours).toBe(false);
+            expect(decision.deferUntilMs).toBeNull();
+            return;
+          }
+          if (decision.inQuietHours) {
+            expect(decision.deferUntilMs).not.toBeNull();
+            expect(decision.deferUntilMs!).toBeGreaterThan(nowMs);
+            expect(decision.deferUntilMs! - nowMs).toBeLessThanOrEqual(24 * 60 * 60 * 1000);
+            const releaseParts = getOffsetDateParts(decision.deferUntilMs!, utcOffsetMinutes);
+            expect(isHourInQuietWindow(releaseParts.hour, startHour, endHour)).toBe(false);
+            expect(releaseParts.minute).toBe(releaseMinute);
+          } else {
+            expect(decision.deferUntilMs).toBeNull();
+          }
+        },
+      ),
+      { numRuns: 300 },
+    );
+  });
+
+  test("PBT: RecurringJob enforces epoch fencing, monotonic window rejection (stale T1 < T2), window dedup, and preservePaused", async () => {
+    await fc.assert(
+      fc.asyncProperty(
+        fc.integer({ min: 30, max: 3600 }),
+        fc.integer({ min: 2, max: 5 }),
+        async (intervalSec, maxRuns) => {
+          const stateMap = new Map<string, unknown>();
+          let nowMs = Date.UTC(2026, 5, 1, 10, 0, 0);
+          let execCount = 0;
+          const scheduledTicks: { targetMs: number; gen: number; windowKey: string }[] = [];
+
+          const ledger = new InMemoryEffectLedger<"canary">();
+          const gateway = new ExternalEffectsGateway<"canary">({
+            ledger,
+            adapters: {
+              canary: {
+                channel: "canary",
+                deliveryClass: "idempotent_native",
+                execute: async () => {
+                  execCount++;
+                  return { externalId: `run_${execCount}`, externalUrl: null };
+                },
+              },
+            },
+            now: () => new Date(nowMs),
+          });
+
+          const ctx: RecurringJobContext = {
+            key: "job:pbt",
+            nowMs: async () => nowMs,
+            sleepUntil: async () => {},
+            runStep: async (_name, fn) => fn(),
+            getState: async <T>(k: string) => (stateMap.get(k) as T | null) ?? null,
+            setState: async <T>(k: string, v: T) => {
+              stateMap.set(k, v);
+            },
+            scheduleNextTick: async (targetMs, gen, windowKey) => {
+              scheduledTicks.push({ targetMs, gen, windowKey });
+            },
+          };
+
+          const s1 = await scheduleRecurringJob(ctx, {
+            jobId: "job-pbt",
+            scope: "ops",
+            mode: "effect_channel",
+            channel: "canary",
+            intervalSec,
+            startImmediately: true,
+            maxRuns,
+          });
+          expect(s1.generation).toBe(1);
+
+          // Pause bumps generation to 2 -> stale tick with gen=1 MUST be a strict no-op!
+          const paused = await pauseRecurringJob(ctx, { reason: "maintenance" });
+          expect(paused?.lifecycle).toBe("paused");
+          expect(paused?.generation).toBe(2);
+
+          const staleTick = await runRecurringJobTick(ctx, gateway, { expectedGeneration: 1 });
+          expect(staleTick.executed).toBe(false);
+          expect(execCount).toBe(0);
+
+          // Auto-heal with preservePaused=true MUST NOT unpause operator-paused job!
+          const preserved = await scheduleRecurringJob(ctx, {
+            jobId: "job-pbt",
+            scope: "ops",
+            mode: "effect_channel",
+            channel: "canary",
+            intervalSec,
+            preservePaused: true,
+            maxRuns,
+          });
+          expect(preserved.lifecycle).toBe("paused");
+
+          // Resume bumps generation to 3
+          const resumed = await resumeRecurringJob(ctx);
+          expect(resumed?.generation).toBe(3);
+
+          const executedWindows: string[] = [];
+          for (let i = 0; i < maxRuns; i++) {
+            nowMs = computeNextWindowTargetMs(nowMs, intervalSec) + 500;
+            const wk = computeRecurringWindowKey("job-pbt", nowMs, intervalSec);
+            const t1 = await runRecurringJobTick(ctx, gateway, { expectedGeneration: 3, windowKey: wk });
+            expect(t1.executed).toBe(true);
+            executedWindows.push(wk);
+
+            // Duplicate tick in the exact same window is a strict no-op!
+            const tDup = await runRecurringJobTick(ctx, gateway, { expectedGeneration: 3, windowKey: wk });
+            expect(tDup.executed).toBe(false);
+
+            // Delayed out-of-order tick from an OLDER window (T1 < T2) MUST be rejected with 0 writes & 0 schedule forks!
+            if (executedWindows.length >= 2) {
+              const schedBefore = scheduledTicks.length;
+              const staleOld = await runRecurringJobTick(ctx, gateway, {
+                expectedGeneration: 3,
+                windowKey: executedWindows[0]!,
+              });
+              expect(staleOld.executed).toBe(false);
+              expect(staleOld.state?.lastWindowKey).toBe(wk);
+              expect(scheduledTicks.length).toBe(schedBefore);
+            }
+          }
+
+          expect(execCount).toBe(maxRuns);
+          const finalState = await ctx.getState<{ lifecycle: string }>("recurring_job");
+          expect(finalState?.lifecycle).toBe("completed");
+        },
+      ),
+      { numRuns: 40 },
+    );
+  });
+
+  test("RecurringJob: manual triggerRecurringJobOnce preserves generation, nextRunAtIso & maxRuns quota and records audit/alert errors", async () => {
+    const stateMap = new Map<string, unknown>();
+    const nowMs = Date.UTC(2026, 5, 1, 12, 0, 0);
+    let taskRuns = 0;
+    const alerts: string[] = [];
+
+    const ctx: RecurringJobContext = {
+      key: "job:sync",
+      nowMs: async () => nowMs,
+      sleepUntil: async () => {},
+      runStep: async (_n, fn) => fn(),
+      getState: async <T>(k: string) => (stateMap.get(k) as T | null) ?? null,
+      setState: async <T>(k: string, v: T) => {
+        stateMap.set(k, v);
+      },
+      executeTask: async () => {
+        taskRuns++;
+        return {
+          ok: taskRuns !== 1,
+          durationMs: 12,
+          executedHost: "worker-1",
+          summary: taskRuns === 1 ? null : "synced",
+          error: taskRuns === 1 ? "transient_timeout" : null,
+        };
+      },
+      recordAudit: async () => {
+        if (taskRuns === 1) throw new Error("telemetry_db_timeout");
+      },
+      onAlertSync: async ({ ok }) => {
+        alerts.push(ok ? "resolved" : "opened");
+        return { synced: true, action: ok ? "resolved" : "opened" };
+      },
+    };
+    const gw = new ExternalEffectsGateway({ ledger: new InMemoryEffectLedger(), adapters: {} });
+
+    const s0 = await scheduleRecurringJob(ctx, {
+      jobId: "sync-1",
+      scope: "ops",
+      mode: "custom_task",
+      taskName: "sync_catalog",
+      intervalSec: 300,
+      maxRuns: 2,
+      alertAfterConsecutiveFailures: 1,
+    });
+    const origNextRun = s0.nextRunAtIso;
+
+    // Trigger 1 fails -> opens alert, surfaces lastAuditError durably, does NOT consume scheduled runsCompleted!
+    const t1 = await triggerRecurringJobOnce(ctx, gw, { nonce: "manual-1" });
+    expect(t1.executed).toBe(true);
+    expect(t1.state?.alertOpen).toBe(true);
+    expect(t1.state?.generation).toBe(1);
+    expect(t1.state?.runsCompleted).toBe(0);
+    expect(t1.state?.manualRunsCompleted).toBe(1);
+    expect(t1.state?.lastAuditError).toContain("telemetry_db_timeout");
+    expect(t1.state?.nextRunAtIso).toBe(origNextRun);
+
+    const t2 = await triggerRecurringJobOnce(ctx, gw, { nonce: "manual-2" });
+    expect(t2.executed).toBe(true);
+    expect(t2.state?.alertOpen).toBe(false);
+    expect(t2.state?.consecutiveFailures).toBe(0);
+    expect(t2.state?.runsCompleted).toBe(0);
+    expect(t2.state?.manualRunsCompleted).toBe(2);
+    expect(t2.state?.lastAuditError).toBeNull();
+    expect(alerts).toEqual(["opened", "resolved"]);
+  });
+
+  test("runObligationWorkflow: lock-free cancel while sleeping, refusal to cancel once executing, and finalizeChannel verification", async () => {
+    const stateMap = new Map<string, unknown>();
+    let nowMs = Date.UTC(2026, 5, 1, 23, 15, 0);
+    let scheduledTargetMs = 0;
+    let writes = 0;
+
+    const ledger = new InMemoryEffectLedger<"webhook" | "finalize">();
+    const gateway = new ExternalEffectsGateway<"webhook" | "finalize">({
+      ledger,
+      adapters: {
+        webhook: {
+          channel: "webhook",
+          deliveryClass: "readback_verified",
+          execute: async () => {
+            writes++;
+            return { externalId: "w1", externalUrl: null };
+          },
+          readback: async () => ({ found: false, definitive: true }),
+        },
+        finalize: {
+          channel: "finalize",
+          deliveryClass: "at_most_once_strict",
+          execute: async () => ({ externalId: "f1", externalUrl: null }),
+        },
+      },
+      now: () => new Date(nowMs),
+    });
+
+    const ctx: DurableExecutionContext = {
+      key: "acme:order-500",
+      nowMs: async () => nowMs,
+      sleepUntil: async () => {},
+      scheduleWakeup: async (targetMs) => {
+        scheduledTargetMs = targetMs;
+      },
+      runStep: async (_n, fn) => fn(),
+      getState: async <T>(k: string) => (stateMap.get(k) as T | null) ?? null,
+      setState: async <T>(k: string, v: T) => {
+        stateMap.set(k, v);
+      },
+    };
+
+    const input: ObligationInput<"webhook" | "finalize"> = {
+      scope: "acme",
+      entityId: "order-500",
+      contentSha256: computeCanonicalContentSha256({ order: 500 }),
+      executionMode: "quiet_hours_aware",
+      quietHours: { enabled: true, utcOffsetMinutes: 0, startHour: 22, endHour: 9, releaseTimeHHMM: "09:00" },
+      legs: [{ legId: "primary", channel: "webhook", payload: { ok: true } }],
+    };
+
+    const sleeping = await runObligationWorkflow(ctx, gateway, input);
+    expect(sleeping.lifecycle).toBe("sleeping_quiet_hours");
+    expect(scheduledTargetMs).toBe(Date.UTC(2026, 5, 2, 9, 0, 0));
+
+    // Conflicting contentSha256 while sleeping fails closed
+    await expect(
+      runObligationWorkflow(ctx, gateway, { ...input, contentSha256: "ffffffffffffffff" }),
+    ).rejects.toThrow("Fail-closed");
+
+    // Cancel immediately while sleeping
+    const cancelled = await cancelObligation<"webhook" | "finalize">(ctx);
+    expect(cancelled?.lifecycle).toBe("cancelled");
+
+    // Delayed wakeup observes cancelled state and executes 0 writes
+    nowMs = scheduledTargetMs;
+    const afterWake = await runObligationWorkflow(ctx, gateway, input);
+    expect(afterWake.lifecycle).toBe("cancelled");
+    expect(writes).toBe(0);
+
+    // 2. Obligation already in `executing` CANNOT be cancelled retroactively
+    const execStateMap = new Map<string, unknown>();
+    const cancelAttemptsDuringExec: (string | null)[] = [];
+    const execCtx: DurableExecutionContext = {
+      key: "acme:order-501",
+      nowMs: async () => nowMs,
+      sleepUntil: async () => {},
+      runStep: async (_n, fn) => {
+        const res = await cancelObligation<"webhook" | "finalize">(execCtx);
+        cancelAttemptsDuringExec.push(res?.lifecycle ?? null);
+        return fn();
+      },
+      getState: async <T>(k: string) => (execStateMap.get(k) as T | null) ?? null,
+      setState: async <T>(k: string, v: T) => {
+        execStateMap.set(k, v);
+      },
+    };
+    const doneExec = await runObligationWorkflow(execCtx, gateway, {
+      ...input,
+      entityId: "order-501",
+      executionMode: "immediate",
+      contentSha256: computeCanonicalContentSha256({ order: 501 }),
+    });
+    expect(cancelAttemptsDuringExec).toEqual(["executing"]);
+    expect(doneExec.lifecycle).toBe("completed");
+    expect(writes).toBe(1);
+
+    // 3. Configurable `isCancellationError` STILL runs `finalizeChannel` AND failed `sync:finalize` never reports green `completed`
+    let finalizeCalls = 0;
+    const finLedger = new InMemoryEffectLedger<"webhook" | "finalize">();
+    const finGateway = new ExternalEffectsGateway<"webhook" | "finalize">({
+      ledger: finLedger,
+      adapters: {
+        webhook: {
+          channel: "webhook",
+          deliveryClass: "readback_verified",
+          execute: async (intent) => {
+            if (intent.payload.cancel) {
+              const e: EffectAdapterError = new Error("upstream_cancelled_410");
+              e.definiteNotSent = true;
+              e.terminal = true;
+              throw e;
+            }
+            return { externalId: "w_ok", externalUrl: null };
+          },
+          readback: async () => ({ found: false, definitive: true }),
+        },
+        finalize: {
+          channel: "finalize",
+          deliveryClass: "at_most_once_strict",
+          execute: async (intent) => {
+            finalizeCalls++;
+            if (intent.payload.failFinalize) {
+              const e: EffectAdapterError = new Error("finalize_timeout_504");
+              e.ambiguous = true;
+              throw e;
+            }
+            return { externalId: `fin_${finalizeCalls}`, externalUrl: null };
+          },
+        },
+      },
+    });
+
+    const cancelMap = new Map<string, unknown>();
+    const cancelCtx: DurableExecutionContext = {
+      key: "acme:order-502",
+      nowMs: async () => nowMs,
+      sleepUntil: async () => {},
+      runStep: async (_n, fn) => fn(),
+      getState: async <T>(k: string) => (cancelMap.get(k) as T | null) ?? null,
+      setState: async <T>(k: string, v: T) => {
+        cancelMap.set(k, v);
+      },
+    };
+    const cancelledBySource = await runObligationWorkflow(cancelCtx, finGateway, {
+      scope: "acme",
+      entityId: "order-502",
+      contentSha256: computeCanonicalContentSha256({ order: 502 }),
+      executionMode: "immediate",
+      legs: [{ legId: "l1", channel: "webhook", payload: { cancel: true } }],
+      finalizeChannel: "finalize",
+      isCancellationError: (err) => err === "upstream_cancelled_410",
+    });
+    expect(cancelledBySource.lifecycle).toBe("cancelled");
+    expect(cancelledBySource.finalized).toBe(true);
+    expect(finalizeCalls).toBe(1);
+
+    // Failed sync:finalize MUST NOT mark finalized=true or green completed
+    const brokenFinMap = new Map<string, unknown>();
+    const brokenFinCtx: DurableExecutionContext = {
+      key: "acme:order-503",
+      nowMs: async () => nowMs,
+      sleepUntil: async () => {},
+      runStep: async (_n, fn) => fn(),
+      getState: async <T>(k: string) => (brokenFinMap.get(k) as T | null) ?? null,
+      setState: async <T>(k: string, v: T) => {
+        brokenFinMap.set(k, v);
+      },
+    };
+    const brokenFin = await runObligationWorkflow(brokenFinCtx, finGateway, {
+      scope: "acme",
+      entityId: "order-503",
+      contentSha256: computeCanonicalContentSha256({ order: 503 }),
+      executionMode: "immediate",
+      legs: [{ legId: "l1", channel: "webhook", payload: { cancel: false } }],
+      finalizeChannel: "finalize",
+      finalizePayload: { failFinalize: true },
+    });
+    expect(brokenFin.finalized).toBe(false);
+    expect(brokenFin.lifecycle).toBe("completed_with_hold");
+  });
+
+  test("runObligationWorkflow: crash-recovery retry across quiet-hours boundary NEVER regresses executing/finalizing back to sleeping_quiet_hours", async () => {
+    const stateMap = new Map<string, unknown>();
+    // Starts at 21:59:50Z (legal window, 10s before 22:00 quiet hours)
+    let nowMs = Date.UTC(2026, 5, 1, 21, 59, 50);
+    let webhookWrites = 0;
+    let finalizeAttempts = 0;
+    let wakeupCalls = 0;
+
+    const ledger = new InMemoryEffectLedger<"webhook" | "finalize">();
+    const gateway = new ExternalEffectsGateway<"webhook" | "finalize">({
+      ledger,
+      now: () => new Date(nowMs),
+      adapters: {
+        webhook: {
+          channel: "webhook",
+          deliveryClass: "readback_verified",
+          execute: async () => {
+            webhookWrites++;
+            // Leg completes at 22:00:05Z (inside quiet hours!)
+            nowMs = Date.UTC(2026, 5, 1, 22, 0, 5);
+            return { externalId: "wh_boundary_1", externalUrl: null };
+          },
+          readback: async () => ({ found: webhookWrites > 0, definitive: true, externalId: "wh_boundary_1" }),
+        },
+        finalize: {
+          channel: "finalize",
+          deliveryClass: "readback_verified",
+          execute: async () => {
+            finalizeAttempts++;
+            if (finalizeAttempts === 1) {
+              const e: EffectAdapterError = new Error("transient_finalize_503");
+              e.definiteNotSent = true;
+              throw e;
+            }
+            return { externalId: "fin_boundary_1", externalUrl: null };
+          },
+          readback: async () => ({ found: false, definitive: true }),
+        },
+      },
+    });
+
+    const ctx: DurableExecutionContext = {
+      key: "acme:boundary-600",
+      nowMs: async () => nowMs,
+      sleepUntil: async () => {
+        wakeupCalls++;
+      },
+      scheduleWakeup: async () => {
+        wakeupCalls++;
+      },
+      runStep: async (_n, fn) => fn(),
+      getState: async <T>(k: string) => (stateMap.get(k) as T | null) ?? null,
+      setState: async <T>(k: string, v: T) => {
+        stateMap.set(k, v);
+      },
+    };
+
+    const input = {
+      scope: "acme",
+      entityId: "boundary-600",
+      contentSha256: computeCanonicalContentSha256({ order: 600 }),
+      executionMode: "quiet_hours_aware" as const,
+      quietHours: { enabled: true, startHour: 22, endHour: 9, utcOffsetMinutes: 0 },
+      legs: [{ legId: "l1", channel: "webhook" as const, payload: { ok: true } }],
+      finalizeChannel: "finalize" as const,
+    };
+
+    // Attempt 1: webhook succeeds at 22:00:05Z, finalize fails transiently -> stays in `finalizing`
+    await expect(runObligationWorkflow(ctx, gateway, input)).rejects.toThrow("transient_finalize_503");
+    const midState = stateMap.get("obligation") as { lifecycle: string };
+    expect(midState.lifecycle).toBe("finalizing");
+
+    // Attempt 2 retries at 22:00:15Z (inside quiet hours): MUST NOT sleep, MUST refuse cancel, MUST finalize immediately!
+    nowMs = Date.UTC(2026, 5, 1, 22, 0, 15);
+    const cancelRefused = await cancelObligation(ctx);
+    expect(cancelRefused?.lifecycle).toBe("finalizing");
+
+    const finalState = await runObligationWorkflow(ctx, gateway, input);
+    expect(finalState.lifecycle).toBe("completed");
+    expect(finalState.finalized).toBe(true);
+    expect(wakeupCalls).toBe(0);
+    expect(webhookWrites).toBe(1);
+    expect(finalizeAttempts).toBe(2);
+  });
+
+  test("RecurringJob: uncaught exception in executeTask records failure, fires alert, and still schedules next tick", async () => {
+    const stateMap = new Map<string, unknown>();
+    let nowMs = Date.UTC(2026, 5, 1, 10, 0, 0);
+    const scheduledTicks: number[] = [];
+    const alerts: string[] = [];
+
+    const ctx: RecurringJobContext = {
+      key: "job:throw-test",
+      nowMs: async () => nowMs,
+      sleepUntil: async () => {},
+      runStep: async (_n, fn) => fn(),
+      getState: async <T>(k: string) => (stateMap.get(k) as T | null) ?? null,
+      setState: async <T>(k: string, v: T) => {
+        stateMap.set(k, v);
+      },
+      scheduleNextTick: async (targetMs) => {
+        scheduledTicks.push(targetMs);
+      },
+      executeTask: async () => {
+        throw new Error("unexpected_worker_exception");
+      },
+      onAlertSync: async ({ ok }) => {
+        alerts.push(ok ? "resolved" : "opened");
+        return { synced: true, action: ok ? "resolved" : "opened" };
+      },
+    };
+    const gw = new ExternalEffectsGateway({ ledger: new InMemoryEffectLedger(), adapters: {} });
+    await scheduleRecurringJob(ctx, {
+      jobId: "throw-test",
+      scope: "ops",
+      mode: "custom_task",
+      taskName: "fragile_sync",
+      intervalSec: 300,
+      alertAfterConsecutiveFailures: 1,
+    });
+    const tickRes = await runRecurringJobTick(ctx, gw, { expectedGeneration: 1 });
+    expect(tickRes.executed).toBe(true);
+    expect(tickRes.state?.lastOutcome).toBe("task_failed");
+    expect(tickRes.state?.consecutiveFailures).toBe(1);
+    expect(tickRes.state?.alertOpen).toBe(true);
+    expect(tickRes.state?.lastError).toContain("unexpected_worker_exception");
+    expect(scheduledTicks.length).toBeGreaterThanOrEqual(2); // initial schedule + post-failure next tick
+    expect(alerts).toEqual(["opened"]);
+  });
+});

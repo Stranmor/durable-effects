@@ -1,0 +1,337 @@
+/**
+ * Multi-node failover HTTP client with strict `definitePreAcceptFailure` classification.
+ *
+ * Designed for replicated workflow/quorum clusters where a caller must know whether a failed
+ * submission was *definitely* rejected before acceptance (safe to fall back locally) versus
+ * *ambiguous* (timeout / TCP reset / HTTP 502 or 504 mid-flight — a cluster node may have
+ * already accepted the request, so callers must NOT execute an uncoordinated fallback).
+ */
+
+export type EndpointRoutingStrategy = "primary_first" | "round_robin";
+
+export class ClusterSubmitError extends Error {
+  readonly definitePreAcceptFailure: boolean;
+  readonly endpointErrors: readonly string[];
+
+  constructor(
+    message: string,
+    opts: { definitePreAcceptFailure: boolean; endpointErrors: readonly string[] },
+  ) {
+    super(message);
+    this.name = "ClusterSubmitError";
+    this.definitePreAcceptFailure = opts.definitePreAcceptFailure;
+    this.endpointErrors = opts.endpointErrors;
+  }
+}
+
+function clampTimeoutMs(raw: number | undefined, fallback: number): number {
+  const val = raw ?? fallback;
+  if (!Number.isFinite(val)) return fallback;
+  return Math.max(200, Math.min(30_000, Math.floor(val)));
+}
+
+function validateRelativePath(path: string): string {
+  if (typeof path !== "string" || !path.startsWith("/") || path.startsWith("//")) {
+    throw new Error(`Invalid cluster request path "${path}": must start with a single "/"`);
+  }
+  return path;
+}
+
+/**
+ * Classifies whether a transport error or HTTP status proves the request was rejected
+ * strictly BEFORE the cluster could accept/commit it.
+ *
+ * Notably:
+ * - HTTP `502 Bad Gateway` and `504 Gateway Timeout` are strictly AMBIGUOUS (`false`),
+ *   because an upstream node may have committed the mutation before resetting the connection.
+ * - HTTP `503 Service Unavailable` and non-408/429 `4xx` responses are pre-accept rejections (`true`).
+ * - Pre-connect socket errors (`ECONNREFUSED`, `ENOTFOUND`, `EHOSTUNREACH`, etc.) are pre-accept (`true`).
+ */
+export function isDefinitePreAcceptFailure(err: unknown, statusCode?: number): boolean {
+  if (typeof statusCode === "number") {
+    if (statusCode === 503) return true;
+    if (statusCode >= 400 && statusCode < 500 && statusCode !== 408 && statusCode !== 429) {
+      return true;
+    }
+    return false;
+  }
+  const errObj = err as { code?: string; name?: string; message?: string; cause?: { code?: string } } | null;
+  const code = String(errObj?.code ?? errObj?.cause?.code ?? "").toUpperCase();
+  if (
+    code === "ECONNREFUSED" ||
+    code === "ENOTFOUND" ||
+    code === "EAI_AGAIN" ||
+    code === "EHOSTUNREACH" ||
+    code === "ENETUNREACH" ||
+    code === "EHOSTDOWN" ||
+    code === "CONNECTIONREFUSED"
+  ) {
+    return true;
+  }
+  const msg = String(errObj?.message ?? err ?? "");
+  if (
+    /\b(ECONNREFUSED|ENOTFOUND|EAI_AGAIN|EHOSTUNREACH|ENETUNREACH|ConnectionRefused|Unable to connect)\b/i.test(
+      msg,
+    )
+  ) {
+    return true;
+  }
+  return false;
+}
+
+export function orderEndpointsForAttempt(
+  endpoints: readonly string[],
+  strategy: EndpointRoutingStrategy,
+  cursor: number,
+): string[] {
+  if (endpoints.length <= 1 || strategy === "primary_first") {
+    return [...endpoints];
+  }
+  const start = ((Math.trunc(cursor) % endpoints.length) + endpoints.length) % endpoints.length;
+  return [...endpoints.slice(start), ...endpoints.slice(0, start)];
+}
+
+export type FetchLike = (input: string, init?: RequestInit) => Promise<Response>;
+
+export interface ClusterFailoverClientOptions {
+  readonly endpoints: readonly string[];
+  readonly perEndpointTimeoutMs?: number;
+  readonly maxResponseBytes?: number;
+  readonly routingStrategy?: EndpointRoutingStrategy;
+  readonly fetchImpl?: FetchLike;
+}
+
+export interface NodeHealthProbe {
+  readonly endpoint: string;
+  readonly ok: boolean;
+  readonly statusCode: number | null;
+  readonly latencyMs: number;
+  readonly error: string | null;
+}
+
+async function readBoundedText(resp: Response, maxBytes: number, signal: AbortSignal): Promise<string> {
+  if (!resp.body) {
+    const text = await resp.text();
+    if (Buffer.byteLength(text, "utf8") > maxBytes) {
+      throw new Error(`response_body_exceeded_${maxBytes}_bytes`);
+    }
+    return text;
+  }
+  const reader = resp.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let totalBytes = 0;
+
+  const onAbort = () => {
+    void reader.cancel(signal.reason).catch(() => {});
+  };
+  if (signal.aborted) {
+    await reader.cancel(signal.reason).catch(() => {});
+    throw signal.reason instanceof Error ? signal.reason : new Error("request_aborted");
+  }
+  signal.addEventListener("abort", onAbort, { once: true });
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (value) {
+        totalBytes += value.byteLength;
+        if (totalBytes > maxBytes) {
+          await reader.cancel("response_too_large").catch(() => {});
+          throw new Error(`response_body_exceeded_${maxBytes}_bytes`);
+        }
+        chunks.push(value);
+      }
+    }
+    if (signal.aborted) {
+      throw signal.reason instanceof Error ? signal.reason : new Error("request_aborted");
+    }
+    return Buffer.concat(chunks.map((c) => Buffer.from(c))).toString("utf8");
+  } finally {
+    signal.removeEventListener("abort", onAbort);
+    reader.releaseLock();
+  }
+}
+
+export class ClusterFailoverClient {
+  readonly endpoints: readonly string[];
+  readonly routingStrategy: EndpointRoutingStrategy;
+  private readonly perEndpointTimeoutMs: number;
+  private readonly maxResponseBytes: number;
+  private readonly fetchImpl: FetchLike;
+  private rrCursor = 0;
+
+  constructor(opts: ClusterFailoverClientOptions) {
+    this.endpoints = opts.endpoints.map((u) => u.replace(/\/+$/, ""));
+    this.routingStrategy = opts.routingStrategy ?? "primary_first";
+    this.perEndpointTimeoutMs = clampTimeoutMs(opts.perEndpointTimeoutMs, 5_000);
+    const rawMaxBytes = opts.maxResponseBytes ?? 1_048_576;
+    this.maxResponseBytes =
+      Number.isFinite(rawMaxBytes) && rawMaxBytes >= 1024 ? Math.floor(rawMaxBytes) : 1_048_576;
+    this.fetchImpl = opts.fetchImpl ?? ((url, init) => fetch(url, init));
+  }
+
+  /**
+   * Sends a JSON POST with mandatory `idempotency-key` header across cluster nodes.
+   * Caller-supplied headers cannot override `idempotency-key` or `content-type`.
+   */
+  async postIdempotent<TRes = unknown>(input: {
+    path: string;
+    payload: unknown;
+    idempotencyKey: string;
+    headers?: Record<string, string>;
+    timeoutMs?: number;
+  }): Promise<{ data: TRes; endpointUsed: string }> {
+    const safeHeaders: Record<string, string> = {};
+    for (const [k, v] of Object.entries(input.headers ?? {})) {
+      const lower = k.toLowerCase();
+      if (lower === "idempotency-key" || lower === "content-type") continue;
+      safeHeaders[k] = v;
+    }
+    safeHeaders["content-type"] = "application/json";
+    safeHeaders["idempotency-key"] = input.idempotencyKey;
+
+    return this.requestWithFailover<TRes>(
+      validateRelativePath(input.path),
+      {
+        method: "POST",
+        headers: safeHeaders,
+        body: JSON.stringify(input.payload),
+      },
+      input.timeoutMs,
+    );
+  }
+
+  async getJson<TRes = unknown>(
+    path: string,
+    timeoutMs?: number,
+  ): Promise<{ data: TRes; endpointUsed: string }> {
+    return this.requestWithFailover<TRes>(validateRelativePath(path), { method: "GET" }, timeoutMs);
+  }
+
+  /**
+   * Probes all configured nodes concurrently on `healthPath` (default `/health`).
+   */
+  async probeNodes(healthPath = "/health", timeoutMs = 3_000): Promise<NodeHealthProbe[]> {
+    const safePath = validateRelativePath(healthPath);
+    const safeTimeout = clampTimeoutMs(timeoutMs, 3_000);
+    return Promise.all(
+      this.endpoints.map(async (endpoint): Promise<NodeHealthProbe> => {
+        const started = Date.now();
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(new Error(`timeout_${safeTimeout}ms`)), safeTimeout);
+        try {
+          const resp = await this.fetchImpl(`${endpoint}${safePath}`, {
+            method: "GET",
+            signal: controller.signal,
+          });
+          await resp.body?.cancel().catch(() => {});
+          return {
+            endpoint,
+            ok: resp.ok,
+            statusCode: resp.status,
+            latencyMs: Date.now() - started,
+            error: resp.ok ? null : `HTTP ${resp.status}`,
+          };
+        } catch (err) {
+          return {
+            endpoint,
+            ok: false,
+            statusCode: null,
+            latencyMs: Date.now() - started,
+            error: err instanceof Error ? err.message.slice(0, 160) : String(err).slice(0, 160),
+          };
+        } finally {
+          clearTimeout(timer);
+        }
+      }),
+    );
+  }
+
+  private async requestWithFailover<TRes>(
+    path: string,
+    init: RequestInit,
+    overrideTimeoutMs?: number,
+  ): Promise<{ data: TRes; endpointUsed: string }> {
+    if (this.endpoints.length === 0) {
+      throw new ClusterSubmitError("ClusterFailoverClient has zero configured endpoints", {
+        definitePreAcceptFailure: true,
+        endpointErrors: ["zero_configured_endpoints"],
+      });
+    }
+
+    const ordered = orderEndpointsForAttempt(this.endpoints, this.routingStrategy, this.rrCursor++);
+    const errors: string[] = [];
+    let allDefinitePreAccept = true;
+    const timeoutMs = clampTimeoutMs(overrideTimeoutMs, this.perEndpointTimeoutMs);
+    const isReadOnlyMethod = (init.method ?? "GET").toUpperCase() === "GET";
+
+    for (const endpoint of ordered) {
+      const url = `${endpoint}${path}`;
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(new Error(`timeout_${timeoutMs}ms`)), timeoutMs);
+      try {
+        const resp = await this.fetchImpl(url, { ...init, signal: controller.signal });
+        if (resp.ok) {
+          try {
+            const text = await readBoundedText(resp, this.maxResponseBytes, controller.signal);
+            const data = (text.trim() ? JSON.parse(text) : null) as TRes;
+            return { data, endpointUsed: endpoint };
+          } catch (bodyErr) {
+            allDefinitePreAccept = false;
+            const bMsg = bodyErr instanceof Error ? bodyErr.message : String(bodyErr);
+            if (!isReadOnlyMethod) {
+              // Node already returned HTTP 2xx — fail closed for mutating requests instead of
+              // silently re-POSTing to another node after an accepted response body stalled/corrupted.
+              throw new ClusterSubmitError(
+                `Cluster HTTP ${resp.status} at ${endpoint}${path} succeeded but response body failed: ${bMsg.slice(0, 180)}`,
+                {
+                  definitePreAcceptFailure: false,
+                  endpointErrors: [...errors, `${endpoint}: HTTP ${resp.status} body_error ${bMsg.slice(0, 160)}`],
+                },
+              );
+            }
+            errors.push(`${endpoint}: HTTP ${resp.status} body_error ${bMsg.slice(0, 160)}`);
+            continue;
+          }
+        }
+        const bodySnippet = (
+          await readBoundedText(resp, Math.min(8_192, this.maxResponseBytes), controller.signal).catch(
+            () => "",
+          )
+        ).slice(0, 220);
+        // 4xx (except 408/429) is deterministic rejection on THIS node,
+        // but if an earlier node failed ambiguously (`allDefinitePreAccept === false`),
+        // preserve `definitePreAcceptFailure: false` so callers fail closed!
+        if (resp.status >= 400 && resp.status < 500 && resp.status !== 408 && resp.status !== 429) {
+          throw new ClusterSubmitError(`Cluster HTTP ${resp.status} at ${endpoint}${path}: ${bodySnippet}`, {
+            definitePreAcceptFailure: allDefinitePreAccept,
+            endpointErrors: [...errors, `${endpoint}: HTTP ${resp.status} ${bodySnippet}`],
+          });
+        }
+        if (!isDefinitePreAcceptFailure(null, resp.status)) {
+          allDefinitePreAccept = false;
+        }
+        errors.push(`${endpoint}: HTTP ${resp.status} ${bodySnippet}`);
+      } catch (err) {
+        if (err instanceof ClusterSubmitError) {
+          throw err;
+        }
+        if (!isDefinitePreAcceptFailure(err)) {
+          allDefinitePreAccept = false;
+        }
+        const msg = err instanceof Error ? err.message : String(err);
+        errors.push(`${endpoint}: ${msg.slice(0, 180)}`);
+      } finally {
+        clearTimeout(timer);
+      }
+    }
+
+    throw new ClusterSubmitError(
+      `All ${this.endpoints.length} cluster endpoints failed for ${path}: ${errors.join(" | ")}`,
+      {
+        definitePreAcceptFailure: allDefinitePreAccept,
+        endpointErrors: errors,
+      },
+    );
+  }
+}
