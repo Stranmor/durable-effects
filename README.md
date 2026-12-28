@@ -75,18 +75,18 @@ While an active attempt still holds a live lease (`now < leaseExpiresAtIso`), co
 Every release publishes a prebuilt ESM + `.d.ts` tarball, `SHA256SUMS`, and Sigstore/SLSA v1 build provenance attestations on [GitHub Releases](https://github.com/Stranmor/durable-effects/releases):
 
 ```bash
-BASE="https://github.com/Stranmor/durable-effects/releases/download/v1.0.9"
-curl -fsSLO "${BASE}/durable-effects-1.0.9.tgz"
+BASE="https://github.com/Stranmor/durable-effects/releases/download/v1.0.10"
+curl -fsSLO "${BASE}/durable-effects-1.0.10.tgz"
 curl -fsSLO "${BASE}/SHA256SUMS"
 sha256sum -c SHA256SUMS
-gh attestation verify durable-effects-1.0.9.tgz --repo Stranmor/durable-effects
+gh attestation verify durable-effects-1.0.10.tgz --repo Stranmor/durable-effects
 gh attestation verify SHA256SUMS --repo Stranmor/durable-effects
 
 # Node.js (add optional peer `pg` if using `wrapPgPool`)
-npm install ./durable-effects-1.0.9.tgz pg
+npm install ./durable-effects-1.0.10.tgz pg
 
 # Bun (built-in `bun` SQL driver works with `wrapBunSql` without `pg`)
-bun add ./durable-effects-1.0.9.tgz
+bun add ./durable-effects-1.0.10.tgz
 ```
 
 ### Build & Run from Source
@@ -256,11 +256,11 @@ const toolPayload = {
 const toolOutcome = await agentEffectsGateway.execute({
   scope: `agent:${sessionId}`,
   entityId: `step:${stepId}:send_email`,
-  channel: "email_send", // declared `at_most_once_strict` or `readback_verified`
+  channel: "email_send", // declared at_most_once_strict or readback_verified
   contentSha256: computeCanonicalContentSha256(toolPayload),
   payload: toolPayload,
 });
-// On agent loop replay -> returns `confirmed_cached` immediately
+// On agent loop replay -> returns confirmed_cached immediately
 // with zero duplicate external emails.
 ```
 

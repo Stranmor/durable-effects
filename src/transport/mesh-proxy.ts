@@ -615,7 +615,9 @@ export async function startMeshProxy(opts: MeshProxyOptions): Promise<MeshProxyH
 
       trackSocket(upstreamSocket);
       upstreamSocket.setKeepAlive(true, socketKeepAliveMs);
-      if (tried > 1 || chosenLabel !== upstreams[0]?.label) failoverCount++;
+      if (tried > 1 || (chosenLabel !== upstreams[0]?.label && chosenLabel !== activeUpstream)) {
+        failoverCount++;
+      }
       activeUpstream = chosenLabel;
 
       const cleanup = () => {

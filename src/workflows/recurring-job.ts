@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import {
   ExternalEffectsGateway,
   computeCanonicalContentSha256,
@@ -602,9 +603,10 @@ export async function triggerRecurringJobOnce<TChannel extends string = string>(
   }
   const nowMs = await ctx.nowMs();
   const defaultNonce = `${nowMs}_${(existing.manualRunsCompleted ?? 0) + 1}`;
-  const cleanNonce =
-    (opts.nonce ?? defaultNonce).replace(/[^a-zA-Z0-9:_-]/g, "_").slice(0, 64) || defaultNonce;
-  const windowKey = `${existing.jobId}:manual:${cleanNonce}`;
+  const rawNonce = opts.nonce ?? defaultNonce;
+  const cleanPrefix = rawNonce.replace(/[^a-zA-Z0-9:_-]/g, "_").slice(0, 32) || "nonce";
+  const nonceDigest = createHash("sha256").update(rawNonce).digest("hex").slice(0, 24);
+  const windowKey = `${existing.jobId}:manual:${cleanPrefix}_${nonceDigest}`;
   const seenManualKeys = existing.recentManualWindowKeys ?? [];
   if (seenManualKeys.includes(windowKey)) {
     return {

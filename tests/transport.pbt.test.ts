@@ -653,6 +653,9 @@ describe("Transport — L4 HTTP/2 Mesh Proxy & Multi-Node Failover Client", () =
     await expect(
       redirectGuardClient.postIdempotent({ path: "/submit", payload: { x: 1 }, idempotencyKey: "   " }),
     ).rejects.toThrow("postIdempotent requires a non-empty idempotencyKey");
+    for (const badPath of ["/\\evil", "/a/../b", "/.."]) {
+      await expect(redirectGuardClient.getJson(badPath)).rejects.toThrow("Invalid cluster request path");
+    }
     await redirectGuardClient.postIdempotent({ path: "/submit", payload: { x: 1 }, idempotencyKey: "k-valid" });
     await redirectGuardClient.probeNodes("/health");
     expect(capturedRedirect).toBe("error");
@@ -677,8 +680,8 @@ describe("Transport — L4 HTTP/2 Mesh Proxy & Multi-Node Failover Client", () =
       { host: "::1", port: 8080, label: "[::1]:8080" },
     ]);
 
-    // 409/412/423 are ambiguous (NOT definitePreAcceptFailure) both in helper AND end-to-end in ClusterFailoverClient
-    for (const ambiguous4xx of [408, 409, 412, 423, 429]) {
+    // 408/409/412/423/429/499 are ambiguous (NOT definitePreAcceptFailure) both in helper AND end-to-end in ClusterFailoverClient
+    for (const ambiguous4xx of [408, 409, 412, 423, 429, 499]) {
       expect(isDefinitePreAcceptFailure(null, ambiguous4xx)).toBe(false);
       let postCalls = 0;
       const postClient = new ClusterFailoverClient({

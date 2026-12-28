@@ -702,11 +702,13 @@ export class ExternalEffectsGateway<TChannel extends string = string> {
     const execCtx = {
       attemptCount: attemptRec.attemptCount,
       renewLease: async (extendByMs?: number): Promise<boolean> => {
+        if (extendByMs !== undefined && (!Number.isFinite(extendByMs) || extendByMs < 1)) {
+          throw new RangeError(
+            `renewLease extendByMs must be a finite number >= 1 (got ${extendByMs})`,
+          );
+        }
         if (!this.ledger.renewAttemptLease) return false;
-        const dur =
-          extendByMs !== undefined && Number.isFinite(extendByMs) && extendByMs >= 1
-            ? Math.floor(extendByMs)
-            : this.leaseDurationMs;
+        const dur = extendByMs !== undefined ? Math.floor(extendByMs) : this.leaseDurationMs;
         const renewNow = this.nowFn();
         return this.ledger.renewAttemptLease({
           idempotencyKey,
@@ -765,6 +767,12 @@ export class ExternalEffectsGateway<TChannel extends string = string> {
           };
         }
         if (failedRec.status === "ambiguous_hold") {
+          await this.ensureHoldNotified(
+            failedRec,
+            intent,
+            failedRec.lastError ?? errMsg,
+            this.nowFn().toISOString(),
+          );
           return {
             outcome: "ambiguous_hold",
             idempotencyKey,

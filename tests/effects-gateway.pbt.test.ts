@@ -1455,5 +1455,34 @@ describe("ExternalEffectsGateway — PBT, lease concurrency, fencing & fail-clos
     }
     expect(fencedErr).toBeInstanceOf(RetryableEffectError);
     expect((fencedErr as RetryableEffectError).ambiguous).toBe(true);
+
+    // execCtx.renewLease() fails closed with RangeError on invalid extendByMs
+    let renewErr: unknown;
+    const badRenewGw = new ExternalEffectsGateway<"webhook">({
+      ledger: new InMemoryEffectLedger<"webhook">(),
+      adapters: {
+        webhook: {
+          channel: "webhook",
+          deliveryClass: "readback_verified",
+          execute: async (_intent, _key, ctx) => {
+            try {
+              await ctx!.renewLease(0);
+            } catch (e) {
+              renewErr = e;
+            }
+            return { externalId: "x", externalUrl: null };
+          },
+          readback: async () => ({ found: false, definitive: true }),
+        },
+      },
+    });
+    await badRenewGw.execute({
+      scope: "acme",
+      entityId: "bad-renew",
+      channel: "webhook",
+      contentSha256: computeCanonicalContentSha256({ a: 1 }),
+      payload: { a: 1 },
+    });
+    expect(renewErr).toBeInstanceOf(RangeError);
   });
 });

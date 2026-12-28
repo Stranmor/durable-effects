@@ -31,8 +31,16 @@ function clampTimeoutMs(raw: number | undefined, fallback: number): number {
 }
 
 function validateRelativePath(path: string): string {
-  if (typeof path !== "string" || !path.startsWith("/") || path.startsWith("//")) {
-    throw new Error(`Invalid cluster request path "${path}": must start with a single "/"`);
+  if (
+    typeof path !== "string" ||
+    !path.startsWith("/") ||
+    path.startsWith("//") ||
+    path.includes("\\") ||
+    path.split(/[/?#]/).includes("..")
+  ) {
+    throw new Error(
+      `Invalid cluster request path "${path}": must start with a single "/" and contain no "\\" or ".." segments`,
+    );
   }
   return path;
 }
@@ -56,8 +64,8 @@ export interface PreAcceptClassificationOptions {
  *   the mutation before dropping/failing the response. Pass `{ treat503AsPreAccept: true }`
  *   only when your ingress guarantees `503` is never emitted post-accept.
  * - HTTP `408 Request Timeout`, `409 Conflict`, `412 Precondition Failed`, `423 Locked`,
- *   and `429 Too Many Requests` are treated as AMBIGUOUS (`false`) because `409`/`412`/`423`
- *   frequently indicate an already-committed or in-flight duplicate resource on idempotent APIs.
+ *   `429 Too Many Requests`, and `499 Client Closed Request` (Nginx) are treated as AMBIGUOUS (`false`)
+ *   because the upstream may already have accepted or committed the mutation.
  * - Other `4xx` responses (e.g. `400`, `401`, `403`, `404`, `422`) are pre-accept rejections (`true`).
  * - Pre-connect socket errors (`ECONNREFUSED`, `ENOTFOUND`, `EHOSTUNREACH`, etc.) are pre-accept (`true`).
  */
@@ -75,7 +83,8 @@ export function isDefinitePreAcceptFailure(
       statusCode !== 409 &&
       statusCode !== 412 &&
       statusCode !== 423 &&
-      statusCode !== 429
+      statusCode !== 429 &&
+      statusCode !== 499
     ) {
       return true;
     }

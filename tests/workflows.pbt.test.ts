@@ -247,6 +247,20 @@ describe("Workflows — Quiet Hours, Multi-Leg Obligations & Epoch-Fenced Recurr
     expect(t2Replay.reason).toBe("duplicate_manual_nonce");
     expect(t2Replay.state?.manualRunsCompleted).toBe(2);
     expect(t2Replay.state?.failuresTotal).toBe(t2.state?.failuresTotal);
+
+    // Distinct nonces with identical sanitized prefixes or punctuation MUST NOT collide
+    const tPunctA = await triggerRecurringJobOnce(ctx, gw, { nonce: "a/b" });
+    const tPunctB = await triggerRecurringJobOnce(ctx, gw, { nonce: "a?b" });
+    expect(tPunctA.executed).toBe(true);
+    expect(tPunctB.executed).toBe(true);
+    expect(tPunctA.windowKey).not.toBe(tPunctB.windowKey);
+
+    const longPrefix = "x".repeat(70);
+    const tLongA = await triggerRecurringJobOnce(ctx, gw, { nonce: `${longPrefix}-1` });
+    const tLongB = await triggerRecurringJobOnce(ctx, gw, { nonce: `${longPrefix}-2` });
+    expect(tLongA.executed).toBe(true);
+    expect(tLongB.executed).toBe(true);
+    expect(tLongA.windowKey).not.toBe(tLongB.windowKey);
   });
 
   test("runObligationWorkflow: lock-free cancel while sleeping, refusal to cancel once executing, and finalizeChannel verification", async () => {
@@ -1101,5 +1115,28 @@ describe("Workflows — Quiet Hours, Multi-Leg Obligations & Epoch-Fenced Recurr
     });
     expect(replay.lifecycle).toBe("completed");
     expect(seenLegHashes.length).toBe(2);
+
+    // Duplicate legId inputs fail closed with RangeError
+    const dupState = new Map<string, unknown>();
+    const dupCtx: DurableExecutionContext = {
+      ...ctx,
+      key: "acme:dup-leg",
+      getState: async <T>(k: string) => (dupState.get(k) as T | null) ?? null,
+      setState: async <T>(k: string, v: T) => {
+        dupState.set(k, v);
+      },
+    };
+    await expect(
+      runObligationWorkflow(dupCtx, gw, {
+        scope: "acme",
+        entityId: "dup-leg-1",
+        contentSha256: parentHashLower,
+        executionMode: "immediate",
+        legs: [
+          { legId: "dup", channel: "webhook", payload: { amount: 1 } },
+          { legId: "dup", channel: "webhook", payload: { amount: 2 } },
+        ],
+      }),
+    ).rejects.toThrow(RangeError);
   });
 });

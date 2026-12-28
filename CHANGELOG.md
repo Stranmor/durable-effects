@@ -4,6 +4,14 @@ All notable changes to `durable-effects` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and semantic versioning.
 
+## [1.0.10] - 2026-12-28
+
+### Fixed
+
+- **Collision-free manual trigger nonce hashing (`src/workflows/recurring-job.ts`):** `triggerRecurringJobOnce()` now hashes the raw `opts.nonce` with SHA-256 when constructing `windowKey`, preventing collisions between distinct nonces that share a 64-character prefix or differ only in sanitized punctuation (e.g. `"a/b"` vs `"a?b"`).
+- **Fail-closed `execCtx.renewLease()` validation & fenced `ambiguous_hold` escalation (`src/effects/gateway.ts`):** `execCtx.renewLease(extendByMs)` now throws `RangeError` on non-positive/non-finite durations instead of falling back silently, and a fenced-out `definiteNotSent` branch observing `ambiguous_hold` invokes `ensureHoldNotified()` consistently with all other hold return paths.
+- **Duplicate `legId` rejection, HTTP `499`/path hardening, and failover counter accuracy (`src/workflows/obligation.ts`, `src/transport/cluster-client.ts`, `src/transport/mesh-proxy.ts`, `README.md`):** `runObligationWorkflow()` now rejects duplicate `legId` inputs with `RangeError`; `isDefinitePreAcceptFailure()` treats Nginx `499 Client Closed Request` as ambiguous (`false`) and `validateRelativePath()` rejects `\` and `..` segments; `MeshProxy` increments `failoverCount` only on actual failover transitions rather than every steady-state standby connection; and Usage Example 2 comments in `README.md` were cleaned of literal backticks.
+
 ## [1.0.9] - 2026-12-28
 
 ### Fixed

@@ -282,6 +282,13 @@ export async function runObligationWorkflow<TChannel extends string = string>(
   }
 
   // Step 3: Execute every requested leg durably via ExternalEffectsGateway.
+  const seenLegIds = new Set<string>();
+  for (const leg of input.legs) {
+    if (seenLegIds.has(leg.legId)) {
+      throw new RangeError(`Duplicate legId in runObligationWorkflow: "${leg.legId}"`);
+    }
+    seenLegIds.add(leg.legId);
+  }
   const updatedLegs: Record<string, ObligationLegSummary<TChannel>> = { ...state.legs };
 
   for (const leg of input.legs) {

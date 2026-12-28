@@ -1,6 +1,6 @@
 {
   "name": "durable-effects",
-  "version": "1.0.9",
+  "version": "1.0.10",
   "description": "Two-phase external effects gateway with lease-guarded readback-first reconciliation, cronless epoch-fenced scheduler, L4 HTTP/2 failover proxy, and deterministic chaos simulation (DST).",
   "author": "Ivan Plankin <stranmor@gmail.com>",
   "license": "MIT",
