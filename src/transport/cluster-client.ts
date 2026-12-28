@@ -236,6 +236,10 @@ export class ClusterFailoverClient {
     headers?: Record<string, string>;
     timeoutMs?: number;
   }): Promise<{ data: TRes; endpointUsed: string }> {
+    const trimmedKey = typeof input.idempotencyKey === "string" ? input.idempotencyKey.trim() : "";
+    if (!trimmedKey) {
+      throw new RangeError("postIdempotent requires a non-empty idempotencyKey");
+    }
     const safeHeaders: Record<string, string> = {};
     for (const [k, v] of Object.entries(input.headers ?? {})) {
       const lower = k.toLowerCase();
@@ -243,7 +247,7 @@ export class ClusterFailoverClient {
       safeHeaders[k] = v;
     }
     safeHeaders["content-type"] = "application/json";
-    safeHeaders["idempotency-key"] = input.idempotencyKey;
+    safeHeaders["idempotency-key"] = trimmedKey;
 
     return this.requestWithFailover<TRes>(
       validateRelativePath(input.path),
@@ -277,6 +281,7 @@ export class ClusterFailoverClient {
         try {
           const resp = await this.fetchImpl(`${endpoint}${safePath}`, {
             method: "GET",
+            redirect: "error",
             signal: controller.signal,
           });
           await resp.body?.cancel().catch(() => {});
@@ -325,7 +330,13 @@ export class ClusterFailoverClient {
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(new Error(`timeout_${timeoutMs}ms`)), timeoutMs);
       try {
-        const resp = await this.fetchImpl(url, { ...init, signal: controller.signal });
+        // Never follow HTTP 3xx redirects automatically: 301/302/303 silently rewrite POST to GET
+        // and cross-origin redirects could leak idempotency-key/auth headers to an unexpected host.
+        const resp = await this.fetchImpl(url, {
+          ...init,
+          redirect: "error",
+          signal: controller.signal,
+        });
         if (resp.ok) {
           try {
             const text = await readBoundedText(resp, this.maxResponseBytes, controller.signal);

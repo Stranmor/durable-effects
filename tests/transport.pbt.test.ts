@@ -636,6 +636,31 @@ describe("Transport — L4 HTTP/2 Mesh Proxy & Multi-Node Failover Client", () =
       expect(() => new ClusterFailoverClient({ endpoints: [badEndpoint] })).toThrow("Invalid cluster endpoint URL");
     }
 
+    // Redirects are forbidden fail-closed (`redirect: "error"`) and blank idempotencyKey is rejected
+    let capturedRedirect: RequestRedirect | undefined;
+    let capturedProbeRedirect: RequestRedirect | undefined;
+    const redirectGuardClient = new ClusterFailoverClient({
+      endpoints: ["http://node-a:8080"],
+      fetchImpl: async (_url, init) => {
+        if ((init?.method ?? "GET") === "POST") {
+          capturedRedirect = init?.redirect;
+        } else {
+          capturedProbeRedirect = init?.redirect;
+        }
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      },
+    });
+    await expect(
+      redirectGuardClient.postIdempotent({ path: "/submit", payload: { x: 1 }, idempotencyKey: "   " }),
+    ).rejects.toThrow("postIdempotent requires a non-empty idempotencyKey");
+    await redirectGuardClient.postIdempotent({ path: "/submit", payload: { x: 1 }, idempotencyKey: "k-valid" });
+    await redirectGuardClient.probeNodes("/health");
+    expect(capturedRedirect).toBe("error");
+    expect(capturedProbeRedirect).toBe("error");
+
+    // Malformed DNS labels in parseUpstreams are rejected fail-closed
+    expect(parseUpstreams(".evil:80,evil.:80,a..b:80,-bad.com:80,bad-.com:80", [])).toEqual([]);
+
     expect(orderEndpointsForAttempt(endpoints, "round_robin", 1)).toEqual([
       "http://node-b:8080",
       "http://node-c:8080",

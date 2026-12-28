@@ -75,18 +75,18 @@ While an active attempt still holds a live lease (`now < leaseExpiresAtIso`), co
 Every release publishes a prebuilt ESM + `.d.ts` tarball, `SHA256SUMS`, and Sigstore/SLSA v1 build provenance attestations on [GitHub Releases](https://github.com/Stranmor/durable-effects/releases):
 
 ```bash
-BASE="https://github.com/Stranmor/durable-effects/releases/download/v1.0.6"
-curl -fsSLO "${BASE}/durable-effects-1.0.6.tgz"
+BASE="https://github.com/Stranmor/durable-effects/releases/download/v1.0.7"
+curl -fsSLO "${BASE}/durable-effects-1.0.7.tgz"
 curl -fsSLO "${BASE}/SHA256SUMS"
 sha256sum -c SHA256SUMS
-gh attestation verify durable-effects-1.0.6.tgz --repo Stranmor/durable-effects
+gh attestation verify durable-effects-1.0.7.tgz --repo Stranmor/durable-effects
 gh attestation verify SHA256SUMS --repo Stranmor/durable-effects
 
 # Node.js (add optional peer `pg` if using `wrapPgPool`)
-npm install ./durable-effects-1.0.6.tgz pg
+npm install ./durable-effects-1.0.7.tgz pg
 
 # Bun (built-in `bun` SQL driver works with `wrapBunSql` without `pg`)
-bun add ./durable-effects-1.0.6.tgz
+bun add ./durable-effects-1.0.7.tgz
 ```
 
 ### Build & Run from Source
@@ -195,12 +195,13 @@ const gateway = new ExternalEffectsGateway<Channel>({
         });
         if (!res.ok) {
           const err: EffectAdapterError = new Error(`HTTP ${res.status}`);
-          if (res.status >= 400 && res.status < 500 && res.status !== 408 && res.status !== 429) {
-            // Deterministic 4xx rejection: side effect definitely did not commit remotely.
+          const isClientError = res.status >= 400 && res.status < 500;
+          if (isClientError && res.status !== 408 && res.status !== 429) {
+            // Deterministic 4xx rejection: side effect definitely did not commit.
             err.definiteNotSent = true;
             err.terminal = true;
           }
-          // 5xx, 408, 429, or network errors stay ambiguous so the next attempt runs readback first.
+          // 5xx, 408, 429, or network errors stay ambiguous so retry runs readback.
           throw err;
         }
         const data = (await res.json()) as { id: string };

@@ -83,6 +83,25 @@ describe("PostgresEffectLedger — SQL contract & live PostgreSQL integration", 
     expect(createIdxs[0]).not.toBe(createIdxs[1]);
     expect(createIdxs[2]).toBe(createIdxs[0]);
 
+    // When information_schema.columns already reports lease_expires_at present, ensureSchema MUST NOT issue ALTER TABLE
+    const migratedSql: string[] = [];
+    const alreadyMigratedExecutor: SqlExecutor = {
+      query: async (sql) => {
+        migratedSql.push(sql);
+        if (sql.includes("information_schema.columns")) {
+          return [{ present: 1 }];
+        }
+        return [];
+      },
+    };
+    const migratedLedger = new PostgresEffectLedger(alreadyMigratedExecutor, {
+      schema: "app_ledger",
+      tableName: "existing_effects",
+      allowInTest: true,
+    });
+    await migratedLedger.ensureSchema();
+    expect(migratedSql.some((s) => s.includes("ALTER TABLE"))).toBe(false);
+
     // Verify ensureSchema retries PG SQLSTATE 23505 across 3+ consecutive catalog races on BOTH CREATE TABLE and CREATE INDEX
     let tableAttempts = 0;
     let indexAttempts = 0;

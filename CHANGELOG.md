@@ -4,6 +4,15 @@ All notable changes to `durable-effects` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and semantic versioning.
 
+## [1.0.7] - 2026-12-28
+
+### Fixed
+
+- **Strict redirect rejection & non-blank idempotency key validation (`src/transport/cluster-client.ts`):** `ClusterFailoverClient` now passes `redirect: "error"` on every `fetch()` call (including `probeNodes`) so HTTP `301`/`302`/`303`/`307`/`308` responses never silently rewrite `POST` to `GET` or forward `idempotency-key`/custom headers to another host, and `postIdempotent()` rejects empty or whitespace-only `idempotencyKey` values fail-closed.
+- **Lock-free rolling-restart schema bootstrap (`src/effects/ledger.ts`):** `PostgresEffectLedger.ensureSchema()` now checks `information_schema.columns` before issuing `ALTER TABLE ... ADD COLUMN IF NOT EXISTS lease_expires_at TIMESTAMPTZ`, avoiding unnecessary `ACCESS EXCLUSIVE` table locks during rolling restarts against already-migrated tables.
+- **Strict definitive readback promotion & ledger default lease parity (`src/effects/gateway.ts`, `src/effects/ledger.ts`):** `ExternalEffectsGateway` now requires `rb.found && rb.definitive` before promoting an effect to `confirmed_via_readback` (failing closed on contradictory `{ found: true, definitive: false }` responses), and `InMemoryEffectLedger.beginAttempt()` now defaults omitted lease durations to `30_000 ms` matching `PostgresEffectLedger`.
+- **RFC 1035/1123 host label validation & README code-block wrapping (`src/transport/mesh-proxy.ts`, `README.md`):** `isValidHost()` now rejects leading/trailing dots, empty labels, and invalid label hyphens (e.g. `.evil`, `a..b`), and two long lines in Usage Example 1 were wrapped to prevent horizontal clipping at 1440px.
+
 ## [1.0.6] - 2026-12-28
 
 ### Fixed

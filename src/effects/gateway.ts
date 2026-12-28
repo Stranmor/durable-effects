@@ -338,10 +338,10 @@ export class ExternalEffectsGateway<TChannel extends string = string> {
       }
 
       if (existing.status === "ambiguous_hold") {
-        // If adapter supports readback and proves the effect actually landed, heal the hold cleanly.
+        // If adapter supports readback and definitively proves the effect landed, heal cleanly.
         if (adapter.readback) {
           const rb = await this.safeReadback(adapter, intent, existing, checkNowIso);
-          if (rb.found) {
+          if (rb.found && rb.definitive) {
             const postRbIso = this.nowFn().toISOString();
             const confirmed = await this.ledger.markConfirmed({
               idempotencyKey,
@@ -406,7 +406,7 @@ export class ExternalEffectsGateway<TChannel extends string = string> {
         if (deliveryClass === "at_most_once_strict") {
           if (adapter.readback) {
             const rb = await this.safeReadback(adapter, intent, existing, checkNowIso);
-            if (rb.found) {
+            if (rb.found && rb.definitive) {
               const postRbIso = this.nowFn().toISOString();
               const confirmed = await this.ledger.markConfirmed({
                 idempotencyKey,
@@ -531,7 +531,7 @@ export class ExternalEffectsGateway<TChannel extends string = string> {
           }
 
           const rb = await this.safeReadback(adapter, intent, existing, checkNowIso);
-          if (rb.found) {
+          if (rb.found && rb.definitive) {
             const postRbIso = this.nowFn().toISOString();
             const confirmed = await this.ledger.markConfirmed({
               idempotencyKey,
@@ -573,7 +573,7 @@ export class ExternalEffectsGateway<TChannel extends string = string> {
         } else if (deliveryClass === "idempotent_native") {
           if (adapter.readback) {
             const rb = await this.safeReadback(adapter, intent, existing, checkNowIso);
-            if (rb.found) {
+            if (rb.found && rb.definitive) {
               const postRbIso = this.nowFn().toISOString();
               const confirmed = await this.ledger.markConfirmed({
                 idempotencyKey,

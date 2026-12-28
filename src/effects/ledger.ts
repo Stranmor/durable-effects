@@ -154,11 +154,10 @@ export class InMemoryEffectLedger<TChannel extends string = string>
         throw new RangeError(`Invalid leaseDurationMs: ${input.leaseDurationMs}`);
       }
     }
+    const effectiveLeaseMs = input.leaseDurationMs ?? 30_000;
     const computedLeaseIso =
       input.leaseExpiresAtIso ??
-      (input.leaseDurationMs !== undefined
-        ? new Date(Date.parse(input.nowIso) + Math.max(1, Math.floor(input.leaseDurationMs))).toISOString()
-        : input.nowIso);
+      new Date(Date.parse(input.nowIso) + Math.max(1, Math.floor(effectiveLeaseMs))).toISOString();
 
     const next: EffectLedgerRecord<TChannel> = {
       idempotencyKey: input.idempotencyKey,
@@ -679,10 +678,25 @@ export class PostgresEffectLedger<TChannel extends string = string>
       // PostgreSQL can raise SQLSTATE 23505 on pg_type_typname_nsp_index when multiple
       // processes execute CREATE TABLE IF NOT EXISTS concurrently on a fresh schema.
       await runDdlWithCatalogRaceRetry(() => this.sql.query(createTableSql));
-      await this.sql.query(`
-        ALTER TABLE ${this.qualifiedTable}
-        ADD COLUMN IF NOT EXISTS lease_expires_at TIMESTAMPTZ
-      `);
+      // Check pg catalog read-only before running ALTER TABLE ADD COLUMN so rolling restarts
+      // against an already-migrated table never acquire an ACCESS EXCLUSIVE table lock.
+      const leaseColRows = await this.sql.query(
+        `
+          SELECT 1 AS present
+          FROM information_schema.columns
+          WHERE table_schema = $1
+            AND table_name = $2
+            AND column_name = 'lease_expires_at'
+          LIMIT 1
+        `,
+        [this.schema, this.tableName],
+      );
+      if (leaseColRows.length === 0) {
+        await this.sql.query(`
+          ALTER TABLE ${this.qualifiedTable}
+          ADD COLUMN IF NOT EXISTS lease_expires_at TIMESTAMPTZ
+        `);
+      }
       // Collision-free index identifier strictly within PostgreSQL's 63-byte NAMEDATALEN limit.
       const idxName = buildScopeStatusIndexName(this.tableName);
       const createIndexSql = `

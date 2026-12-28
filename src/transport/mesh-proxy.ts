@@ -78,7 +78,16 @@ function formatAuthorityHost(host: string): string {
 function isValidHost(host: string): boolean {
   if (!host || host.length > 253) return false;
   if (host.includes(":")) return VALID_IPV6.test(host);
-  return VALID_HOSTNAME_OR_IPV4.test(host) && !host.startsWith("-") && !host.endsWith("-");
+  if (!VALID_HOSTNAME_OR_IPV4.test(host)) return false;
+  if (host.startsWith(".") || host.endsWith(".")) return false;
+  const labels = host.split(".");
+  return labels.every(
+    (label) =>
+      label.length >= 1 &&
+      label.length <= 63 &&
+      !label.startsWith("-") &&
+      !label.endsWith("-"),
+  );
 }
 
 /**

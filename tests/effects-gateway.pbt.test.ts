@@ -1292,4 +1292,63 @@ describe("ExternalEffectsGateway — PBT, lease concurrency, fencing & fail-clos
       }),
     ).rejects.toThrow("already bound to");
   });
+
+  test("Contradictory non-definitive readback ({ found: true, definitive: false }) fails closed and omitted InMemory lease defaults to 30s", async () => {
+    const ledger = new InMemoryEffectLedger<TestChannel>();
+    const startIso = "2026-06-01T10:00:00.000Z";
+    const started = await ledger.beginAttempt({
+      idempotencyKey: "eff:default-lease",
+      scope: "acme",
+      entityId: "job:1",
+      channel: "webhook",
+      deliveryClass: "readback_verified",
+      contentSha256: "aaaaaaaaaaaaaaaa",
+      nowIso: startIso,
+    });
+    expect(started.acquired).toBe(true);
+    expect(started.record.leaseExpiresAtIso).toBe("2026-06-01T10:00:30.000Z");
+    const immediateTakeover = await ledger.beginAttempt({
+      idempotencyKey: "eff:default-lease",
+      scope: "acme",
+      entityId: "job:1",
+      channel: "webhook",
+      deliveryClass: "readback_verified",
+      contentSha256: "aaaaaaaaaaaaaaaa",
+      nowIso: startIso,
+      allowInFlightTakeover: true,
+      expectedAttemptCount: 1,
+    });
+    expect(immediateTakeover.acquired).toBe(false);
+
+    let nowMs = Date.UTC(2026, 5, 1, 10, 5, 0);
+    const gw = new ExternalEffectsGateway<TestChannel>({
+      ledger,
+      leaseDurationMs: 1_000,
+      now: () => new Date(nowMs),
+      adapters: {
+        webhook: {
+          channel: "webhook",
+          deliveryClass: "readback_verified",
+          execute: async () => {
+            throw new Error("socket_timeout");
+          },
+          readback: async () => ({
+            found: true,
+            definitive: false,
+            externalId: "maybe_found",
+            detail: "stale_replica_hint",
+          }),
+        },
+      },
+    });
+    const payload = { op: "non_definitive_readback" };
+    const sha = computeCanonicalContentSha256(payload);
+    await expect(
+      gw.execute({ scope: "acme", entityId: "nd:1", channel: "webhook", contentSha256: sha, payload }),
+    ).rejects.toThrow("socket_timeout");
+    nowMs += 2_000;
+    await expect(
+      gw.execute({ scope: "acme", entityId: "nd:1", channel: "webhook", contentSha256: sha, payload }),
+    ).rejects.toThrow("Readback inconclusive");
+  });
 });
