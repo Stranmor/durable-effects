@@ -63,6 +63,7 @@ export interface MeshProxyHandle {
 const VALID_HOSTNAME_OR_IPV4 = /^[a-zA-Z0-9.-]+$/;
 const VALID_IPV6 = /^[0-9a-fA-F:]+$/;
 const MAX_HEALTH_BODY_BYTES = 16_384;
+const MAX_PRECONNECT_BUFFER_BYTES = 256 * 1024;
 
 function clampInt(raw: number | undefined, fallback: number, min: number, max: number): number {
   const val = raw ?? fallback;
@@ -512,13 +513,37 @@ export async function startMeshProxy(opts: MeshProxyOptions): Promise<MeshProxyH
     trackSocket(clientSocket);
     clientSocket.setNoDelay(true);
     clientSocket.setKeepAlive(true, socketKeepAliveMs);
-    clientSocket.pause();
     totalConnections++;
 
     let clientGone = false;
+    let clientEndedEarly = false;
+    let preconnectBytes = 0;
+    const preconnectChunks: Buffer[] = [];
+    const onPreconnectData = (chunk: Buffer | string) => {
+      const buf = typeof chunk === "string" ? Buffer.from(chunk) : chunk;
+      preconnectBytes += buf.byteLength;
+      if (preconnectBytes > MAX_PRECONNECT_BUFFER_BYTES) {
+        clientGone = true;
+        preconnectChunks.length = 0;
+        clientSocket.destroy();
+        return;
+      }
+      preconnectChunks.push(buf);
+    };
+    const onPreconnectEnd = () => {
+      clientEndedEarly = true;
+    };
+    const detachPreconnect = () => {
+      clientSocket.off("data", onPreconnectData);
+      clientSocket.off("end", onPreconnectEnd);
+    };
     const markClientGone = () => {
       clientGone = true;
+      preconnectChunks.length = 0;
+      detachPreconnect();
     };
+    clientSocket.on("data", onPreconnectData);
+    clientSocket.once("end", onPreconnectEnd);
     clientSocket.once("close", markClientGone);
     clientSocket.once("error", markClientGone);
 
@@ -535,12 +560,16 @@ export async function startMeshProxy(opts: MeshProxyOptions): Promise<MeshProxyH
 
       for (const target of orderedUpstreams) {
         if (closing || clientGone || clientSocket.destroyed) {
+          detachPreconnect();
+          preconnectChunks.length = 0;
           return;
         }
         tried++;
         try {
           const dialed = await dialUpstream(target, connectTimeoutMs);
           if (closing || clientGone || clientSocket.destroyed) {
+            detachPreconnect();
+            preconnectChunks.length = 0;
             dialed.destroy();
             return;
           }
@@ -553,13 +582,17 @@ export async function startMeshProxy(opts: MeshProxyOptions): Promise<MeshProxyH
         }
       }
 
+      detachPreconnect();
+
       if (closing || clientGone || clientSocket.destroyed) {
+        preconnectChunks.length = 0;
         if (upstreamSocket && !upstreamSocket.destroyed) upstreamSocket.destroy();
         if (!clientSocket.destroyed) clientSocket.destroy();
         return;
       }
 
       if (!upstreamSocket || !chosenLabel) {
+        preconnectChunks.length = 0;
         clientSocket.destroy();
         return;
       }
@@ -586,10 +619,20 @@ export async function startMeshProxy(opts: MeshProxyOptions): Promise<MeshProxyH
         if (!clientSocket.destroyed) clientSocket.destroy();
       });
 
-      clientSocket.pipe(upstreamSocket);
+      for (const chunk of preconnectChunks) {
+        upstreamSocket.write(chunk);
+      }
+      preconnectChunks.length = 0;
+
+      if (clientEndedEarly) {
+        upstreamSocket.end();
+      } else {
+        clientSocket.pipe(upstreamSocket);
+      }
       upstreamSocket.pipe(clientSocket);
-      clientSocket.resume();
     })().catch(() => {
+      detachPreconnect();
+      preconnectChunks.length = 0;
       if (!clientSocket.destroyed) clientSocket.destroy();
     });
   });
