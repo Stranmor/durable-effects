@@ -712,4 +712,86 @@ describe("Workflows — Quiet Hours, Multi-Leg Obligations & Epoch-Fenced Recurr
     expect(leg1Writes).toBe(1);
     expect(leg2Writes).toBe(1);
   });
+
+  test("runObligationWorkflow: in-flight leg proved ABSENT by readback during quiet hours NEVER executes fresh write at night (defers to morning)", async () => {
+    const stateMap = new Map<string, unknown>();
+    let nowMs = Date.UTC(2026, 5, 1, 21, 59, 55);
+    let writeAttempts = 0;
+    let committedRemotely = false;
+    let wakeups = 0;
+
+    const ledger = new InMemoryEffectLedger<"notify">();
+    const gateway = new ExternalEffectsGateway<"notify">({
+      ledger,
+      now: () => new Date(nowMs),
+      adapters: {
+        notify: {
+          channel: "notify",
+          deliveryClass: "readback_verified",
+          execute: async () => {
+            writeAttempts++;
+            if (writeAttempts === 1) {
+              // Ambiguous network error BEFORE remote commit, crossing into 22:00:02Z quiet hours
+              nowMs = Date.UTC(2026, 5, 1, 22, 0, 2);
+              const e: EffectAdapterError = new Error("ETIMEDOUT_before_remote_commit");
+              e.ambiguous = true;
+              throw e;
+            }
+            committedRemotely = true;
+            return { externalId: "ext_morning_write", externalUrl: null };
+          },
+          readback: async () => ({
+            found: committedRemotely,
+            definitive: true,
+            externalId: committedRemotely ? "ext_morning_write" : null,
+          }),
+        },
+      },
+    });
+
+    const ctx: DurableExecutionContext = {
+      key: "acme:absent-qh-701",
+      nowMs: async () => nowMs,
+      sleepUntil: async () => {
+        wakeups++;
+      },
+      scheduleWakeup: async () => {
+        wakeups++;
+      },
+      runStep: async (_n, fn) => fn(),
+      getState: async <T>(k: string) => (stateMap.get(k) as T | null) ?? null,
+      setState: async <T>(k: string, v: T) => {
+        stateMap.set(k, v);
+      },
+    };
+
+    const input = {
+      scope: "acme",
+      entityId: "absent-qh-701",
+      contentSha256: computeCanonicalContentSha256({ order: 701 }),
+      executionMode: "quiet_hours_aware" as const,
+      quietHours: { enabled: true, startHour: 22, endHour: 9, utcOffsetMinutes: 0 },
+      legs: [{ legId: "l1", channel: "notify" as const, payload: { msg: "hi" } }],
+    };
+
+    // Attempt 1 fails ambiguously at 22:00:02Z leaving in_flight_unknown (absent remotely)
+    await expect(runObligationWorkflow(ctx, gateway, input)).rejects.toThrow("ETIMEDOUT_before_remote_commit");
+    expect(writeAttempts).toBe(1);
+
+    // Attempt 2 at 22:00:05Z (inside quiet hours): readback proves absent -> MUST NOT write at night, defers to 09:00!
+    nowMs = Date.UTC(2026, 5, 1, 22, 0, 5);
+    const deferred = await runObligationWorkflow(ctx, gateway, input);
+    expect(deferred.lifecycle).toBe("executing");
+    expect(writeAttempts).toBe(1);
+    expect(committedRemotely).toBe(false);
+    expect(wakeups).toBe(1);
+
+    // Morning at 09:00:00Z -> fresh write executes legally
+    nowMs = Date.UTC(2026, 5, 2, 9, 0, 0);
+    const completed = await runObligationWorkflow(ctx, gateway, input);
+    expect(completed.lifecycle).toBe("completed");
+    expect(completed.legs.l1?.externalId).toBe("ext_morning_write");
+    expect(writeAttempts).toBe(2);
+    expect(committedRemotely).toBe(true);
+  });
 });

@@ -198,7 +198,7 @@ export class ExternalEffectsGateway<TChannel extends string = string> {
     intent: Pick<EffectIntent<TChannel>, "scope" | "entityId" | "channel" | "contentSha256" | "idempotencyKey">,
   ): Promise<EffectLedgerRecord<TChannel> | null> {
     const idempotencyKey =
-      intent.idempotencyKey ??
+      intent.idempotencyKey?.trim() ||
       computeEffectIdempotencyKey({
         scope: intent.scope,
         channel: intent.channel,
@@ -208,7 +208,30 @@ export class ExternalEffectsGateway<TChannel extends string = string> {
     return this.ledger.get(idempotencyKey);
   }
 
+  /**
+   * Reconciles an already-recorded effect (`confirmed`, `failed_terminal`, `ambiguous_hold`, or
+   * `in_flight_unknown` via readback / escalation) WITHOUT ever issuing a new external write.
+   * Returns `null` if no effect exists yet or if readback proves the effect must be written fresh
+   * (e.g. so quiet-hours workflows can reconcile immediately at night while deferring fresh writes).
+   */
+  async reconcileExisting(
+    intent: EffectIntent<TChannel>,
+  ): Promise<EffectExecutionOutcome<TChannel> | null> {
+    return this.executeInternal(intent, true);
+  }
+
   async execute(intent: EffectIntent<TChannel>): Promise<EffectExecutionOutcome<TChannel>> {
+    const outcome = await this.executeInternal(intent, false);
+    if (!outcome) {
+      throw new Error(`Internal error: executeInternal(reconcileOnly=false) returned null for ${intent.channel}`);
+    }
+    return outcome;
+  }
+
+  private async executeInternal(
+    intent: EffectIntent<TChannel>,
+    reconcileOnly: boolean,
+  ): Promise<EffectExecutionOutcome<TChannel> | null> {
     const adapter = this.adapters[intent.channel];
     if (!adapter) {
       throw new Error(`No external effect adapter registered for channel "${intent.channel}"`);
@@ -528,6 +551,11 @@ export class ExternalEffectsGateway<TChannel extends string = string> {
           expectedAttemptCount = existing.attemptCount;
         }
       }
+    }
+
+    // Reconcile-only callers never acquire a new write lease or call `adapter.execute()`.
+    if (reconcileOnly) {
+      return null;
     }
 
     // Phase 1: Durably acquire exclusive `in_flight_unknown` lease BEFORE issuing the external call.

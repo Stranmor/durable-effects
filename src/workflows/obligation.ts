@@ -295,22 +295,62 @@ export async function runObligationWorkflow<TChannel extends string = string>(
       continue;
     }
 
-    // If this leg has NOT yet issued an in-flight/held/confirmed remote write and we crossed
-    // into quiet hours, defer it cleanly without regressing lifecycle to `sleeping_quiet_hours`.
-    // Already-in-flight / ambiguous_hold legs bypass quiet hours so readback & escalation run immediately.
+    // If we crossed into quiet hours before finishing all legs:
+    // - For an already `in_flight_unknown` / `ambiguous_hold` / terminal leg, run `reconcileExisting()`
+    //   immediately so readback confirmation & escalation NEVER sleep 11 hours, while guaranteeing
+    //   ZERO fresh external writes inside quiet hours.
+    // - If the leg has not started remotely (or readback proves it was never written), defer cleanly
+    //   until the next legal window while preserving `lifecycle: "executing"` (non-cancellable).
     if (input.quietHours?.enabled && input.executionMode !== "immediate") {
-      const existingRec = await gateway.inspectEffect({
-        scope: input.scope,
-        entityId: `${input.entityId}:${leg.legId}`,
-        channel: leg.channel,
-        contentSha256: input.contentSha256,
+      const checkMs = await ctx.nowMs();
+      const quietCheck = evaluateQuietHours({
+        nowMs: checkMs,
+        audience: "respect_window",
+        utcOffsetMinutes: input.quietHours.utcOffsetMinutes ?? 0,
+        quietStartHour: input.quietHours.startHour ?? 22,
+        quietEndHour: input.quietHours.endHour ?? 9,
+        releaseTimeHHMM: input.quietHours.releaseTimeHHMM ?? "09:00",
       });
-      const needsImmediateRecovery =
-        existingRec !== null &&
-        (existingRec.status === "in_flight_unknown" ||
-          existingRec.status === "ambiguous_hold" ||
-          existingRec.status === "confirmed");
-      if (!needsImmediateRecovery) {
+      if (quietCheck.inQuietHours) {
+        const legIntent = {
+          scope: input.scope,
+          entityId: `${input.entityId}:${leg.legId}`,
+          channel: leg.channel,
+          contentSha256: input.contentSha256,
+          payload: leg.payload,
+        };
+        const existingRec = await gateway.inspectEffect(legIntent);
+        if (
+          existingRec !== null &&
+          (existingRec.status === "in_flight_unknown" ||
+            existingRec.status === "ambiguous_hold" ||
+            existingRec.status === "confirmed" ||
+            existingRec.status === "failed_terminal")
+        ) {
+          const reconciled = await ctx.runStep<EffectExecutionOutcome<TChannel> | null>(
+            `leg:${leg.legId}:reconcile`,
+            async () => gateway.reconcileExisting(legIntent),
+          );
+          if (reconciled !== null) {
+            updatedLegs[leg.legId] = {
+              legId: leg.legId,
+              channel: leg.channel,
+              outcome: reconciled.outcome,
+              externalId: reconciled.externalId,
+              externalUrl: reconciled.externalUrl,
+              alreadyExecuted: reconciled.alreadyExecuted,
+              requiresRepair: reconciled.requiresRepair,
+              error: reconciled.error,
+            };
+            state = {
+              ...state,
+              legs: { ...updatedLegs },
+              updatedAtIso: new Date(await ctx.nowMs()).toISOString(),
+            };
+            await ctx.setState(STATE_KEY, state);
+            continue;
+          }
+        }
         const suspended = await deferIfInQuietHours(true);
         if (suspended) return state;
       }
