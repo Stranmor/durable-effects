@@ -169,6 +169,14 @@ async function readBoundedText(resp: Response, maxBytes: number, signal: AbortSi
   }
 }
 
+function trimTrailingSlashes(input: string): string {
+  let end = input.length;
+  while (end > 0 && input.charCodeAt(end - 1) === 47 /* '/' */) {
+    end -= 1;
+  }
+  return end === input.length ? input : input.slice(0, end);
+}
+
 export class ClusterFailoverClient {
   readonly endpoints: readonly string[];
   readonly routingStrategy: EndpointRoutingStrategy;
@@ -179,7 +187,7 @@ export class ClusterFailoverClient {
   private rrCursor = 0;
 
   constructor(opts: ClusterFailoverClientOptions) {
-    this.endpoints = opts.endpoints.map((u) => u.replace(/\/+$/, ""));
+    this.endpoints = opts.endpoints.map((u) => trimTrailingSlashes(u));
     this.routingStrategy = opts.routingStrategy ?? "primary_first";
     this.perEndpointTimeoutMs = clampTimeoutMs(opts.perEndpointTimeoutMs, 5_000);
     const rawMaxBytes = opts.maxResponseBytes ?? 1_048_576;

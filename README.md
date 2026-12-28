@@ -74,11 +74,11 @@ While an active attempt still holds a live lease (`now < leaseExpiresAtIso`), co
 Every release publishes a prebuilt ESM + `.d.ts` tarball and `SHA256SUMS` on [GitHub Releases](https://github.com/Stranmor/durable-effects/releases):
 
 ```bash
-BASE="https://github.com/Stranmor/durable-effects/releases/download/v1.0.3"
-curl -fsSLO "${BASE}/durable-effects-1.0.3.tgz"
+BASE="https://github.com/Stranmor/durable-effects/releases/download/v1.0.4"
+curl -fsSLO "${BASE}/durable-effects-1.0.4.tgz"
 curl -fsSLO "${BASE}/SHA256SUMS"
 sha256sum -c SHA256SUMS
-npm install ./durable-effects-1.0.3.tgz   # or: bun add ./durable-effects-1.0.3.tgz
+npm install ./durable-effects-1.0.4.tgz   # or: bun add ./durable-effects-1.0.4.tgz
 ```
 
 ### Build & Run from Source

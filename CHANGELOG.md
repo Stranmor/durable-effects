@@ -4,6 +4,12 @@ All notable changes to `durable-effects` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and semantic versioning.
 
+## [1.0.4] - 2026-12-28
+
+### Fixed
+
+- **Linear-time endpoint normalization (`src/transport/cluster-client.ts`):** Replaced the trailing-slash regular expression in `ClusterFailoverClient` with an `O(n)` character scan (`trimTrailingSlashes`), resolving CodeQL `js/polynomial-redos`.
+
 ## [1.0.3] - 2026-12-28
 
 ### Fixed
