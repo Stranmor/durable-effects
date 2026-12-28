@@ -2,6 +2,11 @@
 
 **Two-phase external effects gateway with lease-guarded readback-first reconciliation, attempt fencing, cronless epoch-fenced scheduler, L4 HTTP/2 failover proxy, and Deterministic Simulation Testing (DST) in TypeScript.**
 
+[![CI](https://github.com/Stranmor/durable-effects/actions/workflows/ci.yml/badge.svg)](https://github.com/Stranmor/durable-effects/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/Stranmor/durable-effects?display_name=tag)](https://github.com/Stranmor/durable-effects/releases)
+[![Runtime: Node 20+ / Bun 1.2+](https://img.shields.io/badge/runtime-Node%2020%2B%20%7C%20Bun%201.2%2B-blue.svg)](package.json)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+
 Built for production AI agent runtimes, payment/payout pipelines, and distributed workflows where calling an external API twice (or silently dropping an in-flight side effect on worker crash) is unacceptable. Works on **Bun `>= 1.2`** and **Node.js `>= 20`** (`ESM` + `.d.ts` build).
 
 ---
@@ -20,6 +25,18 @@ Standard retry loops—and even durable workflow engines—share a classic blind
 ---
 
 ## Architecture at a Glance
+
+```mermaid
+flowchart LR
+  Caller["Worker / AI Agent"] -->|"1. Prepare (INSERT ON CONFLICT DO NOTHING)"| PG[("PostgreSQL Effect Ledger\nin_flight_unknown + lease")]
+  PG -->|"2. Lease Acquired (attempt_count = N)"| Ext["External API / Webhook"]
+  Ext -->|"ACK received"| Confirm["Fenced Commit (attempt_count = N)\n-> confirmed"]
+  Ext -.->|"TCP Drop / SIGKILL"| Retry["Retry After Lease Expiry"]
+  Retry -->|"3. Readback First"| Ext
+  Ext -.->|"Found"| Reconciled["confirmed_via_readback\n(0 duplicate writes)"]
+  Ext -.->|"Definitive Absence"| CAS["CAS Takeover (attempt_count = N+1)\nRe-execute safely"]
+  Ext -.->|"Unknown / Strict"| Hold["ambiguous_hold +\nat-least-once onAmbiguousHold"]
+```
 
 | Module | Path | What It Guarantees |
 |---|---|---|
@@ -208,6 +225,11 @@ const toolOutcome = await agentEffectsGateway.execute({
 - **Readback freshness responsibility.** Adapters implementing `readback()` must only return `{ found: false, definitive: true }` when they have affirmatively proven absence (clean `200` against an authoritative endpoint). Any timeout, `5xx`, or eventual-consistency uncertainty must return `{ found: false, definitive: false }`.
 
 ---
+
+## Changelog & Security
+
+- Release notes: [CHANGELOG.md](./CHANGELOG.md)
+- Security model & reporting: [SECURITY.md](./SECURITY.md)
 
 ## License
 
