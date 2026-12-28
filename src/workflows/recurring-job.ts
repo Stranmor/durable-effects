@@ -166,19 +166,22 @@ export async function scheduleRecurringJob<TChannel extends string = string>(
   const nowMs = await ctx.nowMs();
   const nowIso = new Date(nowMs).toISOString();
   const nextGen = (existing?.generation ?? 0) + 1;
+  const nextIntervalSec = Math.floor(input.intervalSec);
   const sameSpec =
     existing !== null &&
     existing.mode === input.mode &&
     existing.channel === (input.channel ?? null) &&
     existing.taskName === (input.taskName ?? null);
+  const sameWindowGrid = sameSpec && existing.intervalSec === nextIntervalSec;
 
-  const currentWindowKey = computeRecurringWindowKey(input.jobId, nowMs, input.intervalSec);
-  const currentWindowAlreadyExecuted = sameSpec && existing.lastWindowKey === currentWindowKey;
+  const currentWindowKey = computeRecurringWindowKey(input.jobId, nowMs, nextIntervalSec);
+  const currentWindowAlreadyExecuted =
+    sameWindowGrid && existing.lastWindowKey === currentWindowKey;
 
   const firstTargetMs =
     input.startImmediately && !currentWindowAlreadyExecuted
       ? nowMs
-      : computeNextWindowTargetMs(nowMs, input.intervalSec);
+      : computeNextWindowTargetMs(nowMs, nextIntervalSec);
   const nextRunAtIso = new Date(firstTargetMs).toISOString();
 
   const state: RecurringJobState<TChannel> = {
@@ -187,7 +190,7 @@ export async function scheduleRecurringJob<TChannel extends string = string>(
     mode: input.mode,
     channel: input.channel ?? null,
     taskName: input.taskName ?? null,
-    intervalSec: Math.floor(input.intervalSec),
+    intervalSec: nextIntervalSec,
     lifecycle: "active",
     generation: nextGen,
     maxRuns: input.maxRuns ?? null,
@@ -197,8 +200,8 @@ export async function scheduleRecurringJob<TChannel extends string = string>(
     consecutiveFailures: sameSpec ? existing.consecutiveFailures : 0,
     failuresTotal: sameSpec ? existing.failuresTotal : 0,
     alertOpen: sameSpec ? existing.alertOpen : false,
-    lastWindowKey: sameSpec ? existing.lastWindowKey : null,
-    lastWindowBucketMs: sameSpec ? (existing.lastWindowBucketMs ?? null) : null,
+    lastWindowKey: sameWindowGrid ? existing.lastWindowKey : null,
+    lastWindowBucketMs: sameWindowGrid ? (existing.lastWindowBucketMs ?? null) : null,
     lastRunAtIso: sameSpec ? existing.lastRunAtIso : null,
     lastSuccessAtIso: sameSpec ? existing.lastSuccessAtIso : null,
     nextRunAtIso,

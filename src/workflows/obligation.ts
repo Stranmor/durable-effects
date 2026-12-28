@@ -225,12 +225,12 @@ export async function runObligationWorkflow<TChannel extends string = string>(
     }
   }
 
-  // Step 2: Quiet-hours deferral (for unexecuted legs only — never in `finalizing`, unless `immediate`)
-  if (
-    state.lifecycle !== "finalizing" &&
-    input.quietHours?.enabled &&
-    input.executionMode !== "immediate"
-  ) {
+  // Step 2: Quiet-hours deferral before execution starts (unless `immediate`).
+  // Once an obligation is in `executing`, check per-leg below so already-in-flight or held legs
+  // recover immediately via readback / escalation without sleeping 11 hours, while brand-new
+  // unstarted legs still defer until the legal window while preserving `lifecycle: "executing"`.
+  const deferIfInQuietHours = async (preserveExecuting: boolean): Promise<boolean> => {
+    if (!input.quietHours?.enabled || input.executionMode === "immediate") return false;
     const currentMs = await ctx.nowMs();
     const quiet = evaluateQuietHours({
       nowMs: currentMs,
@@ -240,21 +240,26 @@ export async function runObligationWorkflow<TChannel extends string = string>(
       quietEndHour: input.quietHours.endHour ?? 9,
       releaseTimeHHMM: input.quietHours.releaseTimeHHMM ?? "09:00",
     });
-    if (quiet.inQuietHours && quiet.deferUntilMs !== null) {
-      state = {
-        ...state,
-        lifecycle: state.lifecycle === "executing" ? "executing" : "sleeping_quiet_hours",
-        scheduledWakeupIso: quiet.deferUntilIso,
-        updatedAtIso: new Date(currentMs).toISOString(),
-      };
-      await ctx.setState(STATE_KEY, state);
-      const reason = `quiet_hours_defer:${input.scope}:${input.entityId}`;
-      if (ctx.scheduleWakeup && quiet.deferUntilMs - currentMs > 5_000) {
-        await ctx.scheduleWakeup(quiet.deferUntilMs, reason, input);
-        return state;
-      }
-      await ctx.sleepUntil(quiet.deferUntilMs, reason);
+    if (!quiet.inQuietHours || quiet.deferUntilMs === null) return false;
+    state = {
+      ...state,
+      lifecycle: preserveExecuting ? "executing" : "sleeping_quiet_hours",
+      scheduledWakeupIso: quiet.deferUntilIso,
+      updatedAtIso: new Date(currentMs).toISOString(),
+    };
+    await ctx.setState(STATE_KEY, state);
+    const reason = `quiet_hours_defer:${input.scope}:${input.entityId}`;
+    if (ctx.scheduleWakeup && quiet.deferUntilMs - currentMs > 5_000) {
+      await ctx.scheduleWakeup(quiet.deferUntilMs, reason, input);
+      return true;
     }
+    await ctx.sleepUntil(quiet.deferUntilMs, reason);
+    return false;
+  };
+
+  if (!hasStartedExecution) {
+    const suspended = await deferIfInQuietHours(false);
+    if (suspended) return state;
   }
 
   // Re-check cancellation after wakeup
@@ -288,6 +293,27 @@ export async function runObligationWorkflow<TChannel extends string = string>(
         prevLeg.outcome === "failed_terminal")
     ) {
       continue;
+    }
+
+    // If this leg has NOT yet issued an in-flight/held/confirmed remote write and we crossed
+    // into quiet hours, defer it cleanly without regressing lifecycle to `sleeping_quiet_hours`.
+    // Already-in-flight / ambiguous_hold legs bypass quiet hours so readback & escalation run immediately.
+    if (input.quietHours?.enabled && input.executionMode !== "immediate") {
+      const existingRec = await gateway.inspectEffect({
+        scope: input.scope,
+        entityId: `${input.entityId}:${leg.legId}`,
+        channel: leg.channel,
+        contentSha256: input.contentSha256,
+      });
+      const needsImmediateRecovery =
+        existingRec !== null &&
+        (existingRec.status === "in_flight_unknown" ||
+          existingRec.status === "ambiguous_hold" ||
+          existingRec.status === "confirmed");
+      if (!needsImmediateRecovery) {
+        const suspended = await deferIfInQuietHours(true);
+        if (suspended) return state;
+      }
     }
 
     const outcome = await ctx.runStep<EffectExecutionOutcome<TChannel>>(

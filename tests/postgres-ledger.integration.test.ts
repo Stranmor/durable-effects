@@ -49,6 +49,39 @@ describe("PostgresEffectLedger — SQL contract & live PostgreSQL integration", 
     expect(createIdxs[0]!.length).toBeLessThanOrEqual(63);
     expect(createIdxs[1]!.length).toBeLessThanOrEqual(63);
     expect(createIdxs[0]).not.toBe(createIdxs[1]);
+
+    // Verify ensureSchema retries PG SQLSTATE 23505 on BOTH concurrent CREATE TABLE and CREATE INDEX
+    let tableAttempts = 0;
+    let indexAttempts = 0;
+    const racingSql: SqlExecutor = {
+      query: async (sql) => {
+        if (sql.includes("CREATE TABLE")) {
+          tableAttempts++;
+          if (tableAttempts === 1) {
+            const err = new Error("duplicate key value violates unique constraint \"pg_type_typname_nsp_index\"");
+            (err as { code?: string }).code = "23505";
+            throw err;
+          }
+        }
+        if (sql.includes("CREATE INDEX")) {
+          indexAttempts++;
+          if (indexAttempts === 1) {
+            const err = new Error("duplicate key value violates unique constraint \"pg_class_relname_nsp_index\"");
+            (err as { code?: string }).code = "23505";
+            throw err;
+          }
+        }
+        return [];
+      },
+    };
+    const raceLedger = new PostgresEffectLedger(racingSql, {
+      schema: "app_ledger",
+      tableName: "concurrent_boot",
+      allowInTest: true,
+    });
+    await raceLedger.ensureSchema();
+    expect(tableAttempts).toBe(2);
+    expect(indexAttempts).toBe(2);
   });
 
   test("SQL contract: issues parameterized ON CONFLICT DO NOTHING, lease-guarded CAS, attempt fencing, and confirmed immutability", async () => {

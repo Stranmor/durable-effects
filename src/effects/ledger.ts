@@ -440,12 +440,15 @@ function buildScopeStatusIndexName(tableName: string): string {
   return `idx_${tableName.slice(0, 36)}_${suffixHash}_scope_st`;
 }
 
-function isPgUniqueTypeRace(err: unknown): boolean {
+function isPgUniqueCatalogRace(err: unknown): boolean {
   const e = err as { code?: unknown; constraint?: unknown; message?: unknown } | null;
   if (!e) return false;
   if (String(e.code ?? "") === "23505") return true;
   const msg = String(e.message ?? "");
-  return msg.includes("pg_type_typname_nsp_index");
+  return (
+    msg.includes("pg_type_typname_nsp_index") ||
+    msg.includes("pg_class_relname_nsp_index")
+  );
 }
 
 export interface PostgresEffectLedgerOptions {
@@ -549,7 +552,7 @@ export class PostgresEffectLedger<TChannel extends string = string>
       } catch (err) {
         // PostgreSQL can raise 23505 on pg_type_typname_nsp_index when two processes
         // execute CREATE TABLE IF NOT EXISTS concurrently on a fresh schema.
-        if (!isPgUniqueTypeRace(err)) throw err;
+        if (!isPgUniqueCatalogRace(err)) throw err;
         await this.sql.query(createTableSql);
       }
       await this.sql.query(`
@@ -558,10 +561,17 @@ export class PostgresEffectLedger<TChannel extends string = string>
       `);
       // Collision-free index identifier strictly within PostgreSQL's 63-byte NAMEDATALEN limit.
       const idxName = buildScopeStatusIndexName(this.tableName);
-      await this.sql.query(`
+      const createIndexSql = `
         CREATE INDEX IF NOT EXISTS ${idxName}
           ON ${this.qualifiedTable} (scope, status, updated_at DESC)
-      `);
+      `;
+      try {
+        await this.sql.query(createIndexSql);
+      } catch (err) {
+        // Concurrent CREATE INDEX IF NOT EXISTS across processes can raise 23505 on pg_class_relname_nsp_index.
+        if (!isPgUniqueCatalogRace(err)) throw err;
+        await this.sql.query(createIndexSql);
+      }
     };
 
     const promise = runDdl().catch((err) => {
@@ -1300,8 +1310,12 @@ export class PostgresEffectLedger<TChannel extends string = string>
 
   async listByScope(scope: string): Promise<EffectLedgerRecord<TChannel>[]> {
     await this.ensureSchema();
+    const selectClause =
+      this.clockSource === "database"
+        ? `SELECT *, (lease_expires_at IS NOT NULL AND lease_expires_at > clock_timestamp()) AS lease_active`
+        : `SELECT *`;
     const rows = await this.sql.query(
-      `SELECT * FROM ${this.qualifiedTable} WHERE scope = $1 ORDER BY idempotency_key ASC`,
+      `${selectClause} FROM ${this.qualifiedTable} WHERE scope = $1 ORDER BY idempotency_key ASC`,
       [scope],
     );
     return rows.map((r) => mapPgRow<TChannel>(r));

@@ -553,4 +553,163 @@ describe("Workflows — Quiet Hours, Multi-Leg Obligations & Epoch-Fenced Recurr
     expect(scheduledTicks.length).toBeGreaterThanOrEqual(2); // initial schedule + post-failure next tick
     expect(alerts).toEqual(["opened"]);
   });
+
+  test("RecurringJob: rescheduling with larger intervalSec and startImmediately executes cleanly instead of stalling on stale_window_already_passed", async () => {
+    const stateMap = new Map<string, unknown>();
+    let nowMs = Date.UTC(2026, 5, 1, 10, 1, 5); // 10:01:05Z (bucket 10:01:00Z for 60s)
+    const scheduled: Array<{ targetMs: number; gen: number; windowKey: string }> = [];
+    let taskRuns = 0;
+
+    const ctx: RecurringJobContext = {
+      key: "job:rescale-interval",
+      nowMs: async () => nowMs,
+      sleepUntil: async () => {},
+      runStep: async (_n, fn) => fn(),
+      getState: async <T>(k: string) => (stateMap.get(k) as T | null) ?? null,
+      setState: async <T>(k: string, v: T) => {
+        stateMap.set(k, v);
+      },
+      scheduleNextTick: async (targetMs, gen, windowKey) => {
+        scheduled.push({ targetMs, gen, windowKey });
+      },
+      executeTask: async () => {
+        taskRuns++;
+        return { ok: true, durationMs: 5, error: null, summary: `run_${taskRuns}` };
+      },
+    };
+    const gw = new ExternalEffectsGateway({ ledger: new InMemoryEffectLedger(), adapters: {} });
+
+    await scheduleRecurringJob(ctx, {
+      jobId: "rescale-interval",
+      scope: "ops",
+      mode: "custom_task",
+      taskName: "sync",
+      intervalSec: 60,
+      startImmediately: true,
+    });
+    const firstTick = await runRecurringJobTick(ctx, gw, {
+      expectedGeneration: 1,
+      windowKey: scheduled[0]!.windowKey,
+    });
+    expect(firstTick.executed).toBe(true);
+    expect(taskRuns).toBe(1);
+
+    // 5 seconds later (10:01:10Z), widen intervalSec 60 -> 300 with startImmediately: true.
+    // New 300s bucket is 10:00:00Z (< previous 60s bucket 10:01:00Z) — MUST NOT stall!
+    nowMs = Date.UTC(2026, 5, 1, 10, 1, 10);
+    const rescheduled = await scheduleRecurringJob(ctx, {
+      jobId: "rescale-interval",
+      scope: "ops",
+      mode: "custom_task",
+      taskName: "sync",
+      intervalSec: 300,
+      startImmediately: true,
+    });
+    expect(rescheduled.generation).toBe(2);
+    expect(rescheduled.runsCompleted).toBe(1);
+    expect(rescheduled.lastWindowBucketMs).toBeNull();
+
+    const latestSched = scheduled[scheduled.length - 1]!;
+    const secondTick = await runRecurringJobTick(ctx, gw, {
+      expectedGeneration: latestSched.gen,
+      windowKey: latestSched.windowKey,
+    });
+    expect(secondTick.executed).toBe(true);
+    expect(secondTick.reason).toBe("executed");
+    expect(taskRuns).toBe(2);
+    expect(scheduled.length).toBeGreaterThanOrEqual(4); // gen1 init + gen1 next + gen2 init + gen2 next
+  });
+
+  test("runObligationWorkflow: in-flight leg crossing quiet hours runs readback immediately without sleeping 11h, while unstarted leg defers", async () => {
+    const stateMap = new Map<string, unknown>();
+    let nowMs = Date.UTC(2026, 5, 1, 21, 59, 55); // 5s before quiet hours
+    let leg1Writes = 0;
+    let leg2Writes = 0;
+    let wakeups = 0;
+
+    const ledger = new InMemoryEffectLedger<"leg1_ch" | "leg2_ch">();
+    const gateway = new ExternalEffectsGateway<"leg1_ch" | "leg2_ch">({
+      ledger,
+      now: () => new Date(nowMs),
+      adapters: {
+        leg1_ch: {
+          channel: "leg1_ch",
+          deliveryClass: "readback_verified",
+          execute: async () => {
+            leg1Writes++;
+            // Remote committed at 21:59:58Z, TCP drops at 22:00:02Z (inside quiet hours!)
+            nowMs = Date.UTC(2026, 5, 1, 22, 0, 2);
+            const e: EffectAdapterError = new Error("ECONNRESET_after_commit");
+            e.ambiguous = true;
+            throw e;
+          },
+          readback: async () => ({
+            found: leg1Writes > 0,
+            definitive: true,
+            externalId: "ext_leg1_rb",
+          }),
+        },
+        leg2_ch: {
+          channel: "leg2_ch",
+          deliveryClass: "readback_verified",
+          execute: async () => {
+            leg2Writes++;
+            return { externalId: "ext_leg2", externalUrl: null };
+          },
+          readback: async () => ({ found: false, definitive: true }),
+        },
+      },
+    });
+
+    const ctx: DurableExecutionContext = {
+      key: "acme:inflight-qh-700",
+      nowMs: async () => nowMs,
+      sleepUntil: async () => {
+        wakeups++;
+      },
+      scheduleWakeup: async () => {
+        wakeups++;
+      },
+      runStep: async (_n, fn) => fn(),
+      getState: async <T>(k: string) => (stateMap.get(k) as T | null) ?? null,
+      setState: async <T>(k: string, v: T) => {
+        stateMap.set(k, v);
+      },
+    };
+
+    const input = {
+      scope: "acme",
+      entityId: "inflight-qh-700",
+      contentSha256: computeCanonicalContentSha256({ order: 700 }),
+      executionMode: "quiet_hours_aware" as const,
+      quietHours: { enabled: true, startHour: 22, endHour: 9, utcOffsetMinutes: 0 },
+      legs: [
+        { legId: "l1", channel: "leg1_ch" as const, payload: { step: 1 } },
+        { legId: "l2", channel: "leg2_ch" as const, payload: { step: 2 } },
+      ],
+    };
+
+    // Attempt 1: leg 1 writes externally then drops TCP at 22:00:02Z -> throws RetryableEffectError
+    await expect(runObligationWorkflow(ctx, gateway, input)).rejects.toThrow("ECONNRESET_after_commit");
+    expect(leg1Writes).toBe(1);
+    expect(leg2Writes).toBe(0);
+
+    // Attempt 2 at 22:00:05Z (inside quiet hours): leg 1 recovers immediately via readback (0 new writes!),
+    // then unstarted leg 2 defers cleanly until 09:00 while preserving lifecycle="executing" (non-cancellable).
+    nowMs = Date.UTC(2026, 5, 1, 22, 0, 5);
+    const mid = await runObligationWorkflow(ctx, gateway, input);
+    expect(mid.legs.l1?.outcome).toBe("confirmed_via_readback");
+    expect(mid.legs.l1?.externalId).toBe("ext_leg1_rb");
+    expect(leg1Writes).toBe(1);
+    expect(leg2Writes).toBe(0);
+    expect(mid.lifecycle).toBe("executing");
+    expect(wakeups).toBe(1);
+
+    // Next morning at 09:00:00Z -> leg 2 executes and completes
+    nowMs = Date.UTC(2026, 5, 2, 9, 0, 0);
+    const done = await runObligationWorkflow(ctx, gateway, input);
+    expect(done.lifecycle).toBe("completed");
+    expect(leg1Writes).toBe(1);
+    expect(leg2Writes).toBe(1);
+  });
 });

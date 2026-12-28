@@ -189,6 +189,25 @@ export class ExternalEffectsGateway<TChannel extends string = string> {
     this.onAmbiguousHold = opts.onAmbiguousHold;
   }
 
+  /**
+   * Read-only lookup of an existing ledger record for an intent without mutating state.
+   * Used by workflows to distinguish an already-in-flight/held effect (which needs immediate
+   * readback or escalation) from a brand-new unstarted write.
+   */
+  async inspectEffect(
+    intent: Pick<EffectIntent<TChannel>, "scope" | "entityId" | "channel" | "contentSha256" | "idempotencyKey">,
+  ): Promise<EffectLedgerRecord<TChannel> | null> {
+    const idempotencyKey =
+      intent.idempotencyKey ??
+      computeEffectIdempotencyKey({
+        scope: intent.scope,
+        channel: intent.channel,
+        entityId: intent.entityId,
+        contentSha256: intent.contentSha256,
+      });
+    return this.ledger.get(idempotencyKey);
+  }
+
   async execute(intent: EffectIntent<TChannel>): Promise<EffectExecutionOutcome<TChannel>> {
     const adapter = this.adapters[intent.channel];
     if (!adapter) {
@@ -586,7 +605,7 @@ export class ExternalEffectsGateway<TChannel extends string = string> {
       renewLease: async (extendByMs?: number): Promise<boolean> => {
         if (!this.ledger.renewAttemptLease) return false;
         const dur =
-          extendByMs !== undefined && Number.isFinite(extendByMs) && extendByMs > 0
+          extendByMs !== undefined && Number.isFinite(extendByMs) && extendByMs >= 1
             ? Math.floor(extendByMs)
             : this.leaseDurationMs;
         const renewNow = this.nowFn();

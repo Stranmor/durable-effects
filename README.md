@@ -89,11 +89,11 @@ $ bun src/cli.ts dst --seeds 50 --days 30 --brutal --verify-replay
 
 durable-effects DST (50 seeds × 30 virtual days = 1500 days, BRUTAL chaos)
 ──────────────────────────────────────────────────────────────────────────────
-  Wall time:                1632 ms
+  Wall time:                2453 ms
   Obligations converged:    4500 (10760 external effects, 2946 wallet entries)
-  Faults injected:          2369 node kills | 1353 partitions | 6123 worker SIGKILLs
-                            5027 post-commit TCP drops | 3488 duplicate triggers
-  Safeguards triggered:     3104 readback saves (prevented dupes) | 487 strict holds | 1538 lease backoffs
+  Faults injected:          2369 node kills | 1352 partitions | 6122 worker SIGKILLs
+                            5021 post-commit TCP drops | 3488 duplicate triggers
+  Safeguards triggered:     3106 readback saves (prevented dupes) | 487 strict holds | 1533 lease backoffs
   Invariant violations:     0
   Seed #1001 stateHash:     dfb8752bd3e053a25d0f3df0a2b6ef19...
   Bit-for-bit replay match: YES (exact SHA-256 match)

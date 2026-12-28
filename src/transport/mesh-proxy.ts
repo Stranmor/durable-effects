@@ -356,6 +356,9 @@ export function mergeProbeResult(
     ) {
       return existing;
     }
+    if (existing && existing.ok === true && existing.lastCheckedAtMs >= probeStartedAtMs) {
+      return existing;
+    }
     return { ...incoming, consecutiveProbeFailures: 0 };
   }
 
