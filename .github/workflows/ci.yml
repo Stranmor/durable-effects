@@ -41,13 +41,8 @@ jobs:
         with:
           bun-version: ${{ matrix.bun-version }}
 
-      - name: Install dependencies
-        run: |
-          if [ "${{ matrix.bun-version }}" = "1.5.0" ]; then
-            bun install --frozen-lockfile
-          else
-            bun install --no-save
-          fi
+      - name: Install dependencies (frozen lockfile)
+        run: bun install --frozen-lockfile
 
       - name: Strict TypeScript check & ESM build
         run: bun run typecheck && bun run build
@@ -57,8 +52,10 @@ jobs:
           TEST_DATABASE_URL: postgres://durable_test@127.0.0.1:5432/durable_test_db
         run: bun test
 
-      - name: Runnable Example Smoke Check
-        run: bun run demo
+      - name: Runnable Example Smoke Check (in-memory & live PostgreSQL 17)
+        env:
+          DATABASE_URL: postgres://durable_test@127.0.0.1:5432/durable_test_db
+        run: bun run demo && bun examples/postgres-payment-and-webhook.ts
 
       - name: Brutal Chaos DST (1,500 virtual days + bit-for-bit replay)
         run: bun run dst
@@ -150,6 +147,64 @@ jobs:
               schema,
               allowInTest: true,
             });
+            // 1. 10-way concurrent INSERT ... ON CONFLICT DO NOTHING race + active lease + fencing + immutability
+            const raceHash = effectsPkg.computeCanonicalContentSha256({ nodeRace: true });
+            const raceBase = {
+              idempotencyKey: "eff:node:race:1",
+              scope: "node-ci",
+              entityId: "race-1",
+              channel: "webhook",
+              deliveryClass: "readback_verified",
+              contentSha256: raceHash,
+              nowIso: new Date().toISOString(),
+              leaseDurationMs: 25_000,
+            };
+            const raceResults = await Promise.all(Array.from({ length: 10 }, () => ledger.beginAttempt(raceBase)));
+            assert.equal(raceResults.filter((r) => r.acquired).length, 1);
+            const blockedActive = await ledger.beginAttempt({
+              ...raceBase,
+              allowInFlightTakeover: true,
+              expectedAttemptCount: 1,
+            });
+            assert.equal(blockedActive.acquired, false);
+            await ledger.releaseAttemptLease({
+              idempotencyKey: raceBase.idempotencyKey,
+              expectedAttemptCount: 1,
+              nowIso: new Date().toISOString(),
+              error: "simulated_drop",
+            });
+            const takeover = await ledger.beginAttempt({
+              ...raceBase,
+              allowInFlightTakeover: true,
+              expectedAttemptCount: 1,
+            });
+            assert.equal(takeover.acquired, true);
+            assert.equal(takeover.record.attemptCount, 2);
+            const fencedConfirm = await ledger.markConfirmed({
+              idempotencyKey: raceBase.idempotencyKey,
+              externalId: "stale_attempt_1",
+              externalUrl: null,
+              nowIso: new Date().toISOString(),
+              expectedAttemptCount: 1,
+            });
+            assert.equal(fencedConfirm.status, "in_flight_unknown");
+            const confirmed = await ledger.markConfirmed({
+              idempotencyKey: raceBase.idempotencyKey,
+              externalId: "node_race_ext_2",
+              externalUrl: null,
+              nowIso: new Date().toISOString(),
+              expectedAttemptCount: 2,
+            });
+            assert.equal(confirmed.status, "confirmed");
+            const holdAfterConfirm = await ledger.markAmbiguousHold({
+              idempotencyKey: raceBase.idempotencyKey,
+              error: "late_noise",
+              nowIso: new Date().toISOString(),
+            });
+            assert.equal(holdAfterConfirm.status, "confirmed");
+            assert.equal(holdAfterConfirm.externalId, "node_race_ext_2");
+
+            // 2. Full ExternalEffectsGateway post-commit TCP drop -> readback recovery
             let calls = 0;
             const seen = new Map();
             const gw = new effectsPkg.ExternalEffectsGateway({
@@ -184,7 +239,7 @@ jobs:
             assert.equal(recovered.outcome, "confirmed_via_readback");
             assert.equal(recovered.externalId, "node_ext_1");
             assert.equal(calls, 1);
-            console.log(`Node ${process.version}: all 6 subpath exports + live pg Pool verified.`);
+            console.log(`Node ${process.version}: all 6 subpath exports + 10-way PG race/fencing + live pg Pool verified.`);
           } finally {
             await pool.query(`DROP SCHEMA IF EXISTS ${schema} CASCADE`).catch(() => {});
             await pool.end().catch(() => {});

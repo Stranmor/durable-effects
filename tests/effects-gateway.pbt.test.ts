@@ -1034,4 +1034,75 @@ describe("ExternalEffectsGateway — PBT, lease concurrency, fencing & fail-clos
       }),
     ).rejects.toBeInstanceOf(RetryableEffectError);
   });
+
+  test("Uppercase hex contentSha256 canonicalizes to lowercase and markHoldNotified mutates ONLY ambiguous_hold rows", async () => {
+    const ledger = new InMemoryEffectLedger<TestChannel>();
+    let writes = 0;
+    const gateway = new ExternalEffectsGateway<TestChannel>({
+      ledger,
+      adapters: {
+        webhook: {
+          channel: "webhook",
+          deliveryClass: "readback_verified",
+          execute: async () => {
+            writes++;
+            return { externalId: `wh_case_${writes}`, externalUrl: null };
+          },
+          readback: async () => ({ found: false, definitive: true }),
+        },
+      },
+    });
+
+    const payload = { invoice: "case-hex-1" };
+    const lowerHash = computeCanonicalContentSha256(payload);
+    const upperHash = lowerHash.toUpperCase();
+    expect(
+      computeEffectIdempotencyKey({ scope: "acme", channel: "webhook", entityId: "inv-case", contentSha256: upperHash }),
+    ).toBe(
+      computeEffectIdempotencyKey({ scope: "acme", channel: "webhook", entityId: "inv-case", contentSha256: lowerHash }),
+    );
+
+    const first = await gateway.execute({
+      scope: "acme",
+      entityId: "inv-case",
+      channel: "webhook",
+      contentSha256: upperHash,
+      payload,
+    });
+    expect(first.outcome).toBe("confirmed_fresh");
+
+    const second = await gateway.execute({
+      scope: "acme",
+      entityId: "inv-case",
+      channel: "webhook",
+      contentSha256: lowerHash,
+      payload,
+    });
+    expect(second.outcome).toBe("confirmed_cached");
+    expect(writes).toBe(1);
+
+    // markHoldNotified MUST ignore in_flight_unknown and failed_terminal rows, mutating ONLY ambiguous_hold
+    const inFlightKey = "eff:hold-filter:inflight";
+    await ledger.beginAttempt({
+      idempotencyKey: inFlightKey,
+      scope: "acme",
+      entityId: "hold-filter-1",
+      channel: "webhook",
+      deliveryClass: "readback_verified",
+      contentSha256: lowerHash,
+      nowIso: "2026-06-01T16:00:00.000Z",
+      leaseExpiresAtIso: "2026-06-01T16:00:30.000Z",
+    });
+    await ledger.markHoldNotified({ idempotencyKey: inFlightKey, nowIso: "2026-06-01T16:00:01.000Z" });
+    expect((await ledger.get(inFlightKey))?.meta.hold_notified).toBeUndefined();
+
+    await ledger.markAmbiguousHold({
+      idempotencyKey: inFlightKey,
+      error: "ambiguous_timeout",
+      nowIso: "2026-06-01T16:00:02.000Z",
+      expectedAttemptCount: 1,
+    });
+    await ledger.markHoldNotified({ idempotencyKey: inFlightKey, nowIso: "2026-06-01T16:00:03.000Z" });
+    expect((await ledger.get(inFlightKey))?.meta.hold_notified).toBe(true);
+  });
 });

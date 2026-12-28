@@ -7,6 +7,7 @@ export {
   type EndpointRoutingStrategy,
   type FetchLike,
   type NodeHealthProbe,
+  type PreAcceptClassificationOptions,
 } from "./cluster-client.ts";
 export {
   mergeProbeResult,

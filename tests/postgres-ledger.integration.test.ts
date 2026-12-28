@@ -39,16 +39,25 @@ describe("PostgresEffectLedger — SQL contract & live PostgreSQL integration", 
       allowInTest: true,
     });
     expect(validA.qualifiedTable).toBe(`app_ledger.${longTableA}`);
-    // Concurrent ensureSchema calls on the same client deduplicate into a single DDL pass
+    // Concurrent ensureSchema calls on the same instance deduplicate into a single DDL pass
     await Promise.all([validA.ensureSchema(), validA.ensureSchema(), validA.ensureSchema()]);
     await validB.ensureSchema();
+    // A fresh PostgresEffectLedger instance sharing the SAME SqlExecutor cleanly re-runs idempotent DDL
+    // (critical if a table/schema was dropped and recreated out-of-band over a reused Pool).
+    const freshValidA = new PostgresEffectLedger(noop, {
+      schema: "app_ledger",
+      tableName: longTableA,
+      allowInTest: true,
+    });
+    await freshValidA.ensureSchema();
     const createIdxs = seenSql
       .filter((s) => s.includes("CREATE INDEX"))
       .map((s) => s.match(/CREATE INDEX IF NOT EXISTS ([a-z0-9_]+)/)?.[1] ?? "");
-    expect(createIdxs.length).toBe(2);
+    expect(createIdxs.length).toBe(3);
     expect(createIdxs[0]!.length).toBeLessThanOrEqual(63);
     expect(createIdxs[1]!.length).toBeLessThanOrEqual(63);
     expect(createIdxs[0]).not.toBe(createIdxs[1]);
+    expect(createIdxs[2]).toBe(createIdxs[0]);
 
     // Verify ensureSchema retries PG SQLSTATE 23505 on BOTH concurrent CREATE TABLE and CREATE INDEX
     let tableAttempts = 0;
@@ -255,6 +264,7 @@ describe("PostgresEffectLedger — SQL contract & live PostgreSQL integration", 
     const holdUpdate = dbClockQueries.find((q) => q.sql.includes("hold_notified_at"));
     expect(holdUpdate).toBeDefined();
     expect(holdUpdate!.sql).toContain("clock_timestamp()");
+    expect(holdUpdate!.sql).toContain("AND status = 'ambiguous_hold'");
     expect(holdUpdate!.params).toEqual(["eff:sql:hold"]);
   });
 
@@ -504,6 +514,24 @@ describe("PostgresEffectLedger — SQL contract & live PostgreSQL integration", 
         });
         expect(fromRetryable.acquired).toBe(true);
         expect(fromRetryable.record.attemptCount).toBe(2);
+
+        // markHoldNotified MUST ignore in_flight_unknown and mutate ONLY ambiguous_hold
+        await ledger.markHoldNotified({
+          idempotencyKey: "eff:pg:planned:1",
+          nowIso: "2026-06-01T15:01:03.000Z",
+        });
+        expect((await ledger.get("eff:pg:planned:1"))?.meta.hold_notified).toBeUndefined();
+        await ledger.markAmbiguousHold({
+          idempotencyKey: "eff:pg:planned:1",
+          error: "timeout_hold",
+          nowIso: "2026-06-01T15:01:04.000Z",
+          expectedAttemptCount: 2,
+        });
+        await ledger.markHoldNotified({
+          idempotencyKey: "eff:pg:planned:1",
+          nowIso: "2026-06-01T15:01:05.000Z",
+        });
+        expect((await ledger.get("eff:pg:planned:1"))?.meta.hold_notified).toBe(true);
 
         // 9. Full ExternalEffectsGateway backed by live PostgresEffectLedger (post-commit TCP drop -> readback heal)
         const remoteLog = new Map<string, string>();

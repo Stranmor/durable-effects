@@ -4,6 +4,7 @@ export {
   canonicalJson,
   computeCanonicalContentSha256,
   computeEffectIdempotencyKey,
+  normalizeContentSha256,
   type ExternalEffectsGatewayOptions,
 } from "./gateway.ts";
 export {

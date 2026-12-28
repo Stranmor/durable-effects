@@ -968,4 +968,131 @@ describe("Workflows — Quiet Hours, Multi-Leg Obligations & Epoch-Fenced Recurr
     expect(replayed.state?.lastSummary).toBe("done_once");
     expect(taskExecutions).toBe(1);
   });
+
+  test("RecurringJob: recordAudit and onAlertSync run inside ctx.runStep so crash before setState NEVER duplicates audit or alert callbacks", async () => {
+    const stateMap = new Map<string, unknown>();
+    const stepJournal = new Map<string, unknown>();
+    const nowMs = Date.UTC(2026, 5, 1, 13, 0, 0);
+    let auditCalls = 0;
+    let alertCalls = 0;
+    let crashSetStateOnce = false;
+
+    const ctx: RecurringJobContext = {
+      key: "job:audit-alert-replay",
+      nowMs: async () => nowMs,
+      sleepUntil: async () => {},
+      runStep: async <T>(name: string, fn: () => Promise<T>): Promise<T> => {
+        if (stepJournal.has(name)) {
+          return structuredClone(stepJournal.get(name)) as T;
+        }
+        const val = await fn();
+        stepJournal.set(name, structuredClone(val));
+        return val;
+      },
+      getState: async <T>(k: string) => (stateMap.get(k) as T | null) ?? null,
+      setState: async <T>(k: string, v: T) => {
+        if (crashSetStateOnce && alertCalls > 0) {
+          crashSetStateOnce = false;
+          throw new Error("CRASH_AFTER_ALERT_BEFORE_STATE");
+        }
+        stateMap.set(k, v);
+      },
+      executeTask: async () => ({
+        ok: false,
+        durationMs: 15,
+        error: "downstream_500",
+        summary: null,
+      }),
+      recordAudit: async () => {
+        auditCalls++;
+      },
+      onAlertSync: async () => {
+        alertCalls++;
+        return { synced: true, action: "opened" };
+      },
+    };
+    const gw = new ExternalEffectsGateway({ ledger: new InMemoryEffectLedger(), adapters: {} });
+
+    await scheduleRecurringJob(ctx, {
+      jobId: "audit-alert-replay",
+      scope: "ops",
+      mode: "custom_task",
+      taskName: "sync_check",
+      intervalSec: 3600,
+      alertAfterConsecutiveFailures: 1,
+    });
+
+    crashSetStateOnce = true;
+    await expect(runRecurringJobTick(ctx, gw, { expectedGeneration: 1 })).rejects.toThrow(
+      "CRASH_AFTER_ALERT_BEFORE_STATE",
+    );
+    expect(auditCalls).toBe(1);
+    expect(alertCalls).toBe(1);
+
+    const replayed = await runRecurringJobTick(ctx, gw, { expectedGeneration: 1 });
+    expect(replayed.executed).toBe(true);
+    expect(replayed.state?.alertOpen).toBe(true);
+    expect(auditCalls).toBe(1);
+    expect(alertCalls).toBe(1);
+  });
+
+  test("runObligationWorkflow: binds each leg contentSha256 to leg.payload and normalizes uppercase parent contentSha256", async () => {
+    const stateMap = new Map<string, unknown>();
+    const ledger = new InMemoryEffectLedger<"webhook">();
+    const seenLegHashes: string[] = [];
+    const gw = new ExternalEffectsGateway<"webhook">({
+      ledger,
+      adapters: {
+        webhook: {
+          channel: "webhook",
+          deliveryClass: "readback_verified",
+          execute: async (intent) => {
+            seenLegHashes.push(intent.contentSha256);
+            return { externalId: `wh_${seenLegHashes.length}`, externalUrl: null };
+          },
+          readback: async () => ({ found: false, definitive: true }),
+        },
+      },
+    });
+    const ctx: DurableExecutionContext = {
+      key: "acme:per-leg-hash",
+      nowMs: async () => Date.UTC(2026, 5, 1, 14, 0, 0),
+      sleepUntil: async () => {},
+      runStep: async (_n, fn) => fn(),
+      getState: async <T>(k: string) => (stateMap.get(k) as T | null) ?? null,
+      setState: async <T>(k: string, v: T) => {
+        stateMap.set(k, v);
+      },
+    };
+
+    const parentHashLower = computeCanonicalContentSha256({ order: "per-leg-1" });
+    const done = await runObligationWorkflow(ctx, gw, {
+      scope: "acme",
+      entityId: "per-leg-1",
+      contentSha256: parentHashLower.toUpperCase(),
+      executionMode: "immediate",
+      legs: [
+        { legId: "l1", channel: "webhook", payload: { amount: 100 } },
+        { legId: "l2", channel: "webhook", payload: { amount: 250 } },
+      ],
+    });
+    expect(done.contentSha256).toBe(parentHashLower);
+    expect(seenLegHashes.length).toBe(2);
+    expect(seenLegHashes[0]).not.toBe(parentHashLower);
+    expect(seenLegHashes[0]).not.toBe(seenLegHashes[1]);
+
+    // Lowercase replay matches normalized stored uppercase digest cleanly
+    const replay = await runObligationWorkflow(ctx, gw, {
+      scope: "acme",
+      entityId: "per-leg-1",
+      contentSha256: parentHashLower,
+      executionMode: "immediate",
+      legs: [
+        { legId: "l1", channel: "webhook", payload: { amount: 100 } },
+        { legId: "l2", channel: "webhook", payload: { amount: 250 } },
+      ],
+    });
+    expect(replay.lifecycle).toBe("completed");
+    expect(seenLegHashes.length).toBe(2);
+  });
 });

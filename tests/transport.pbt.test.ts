@@ -413,13 +413,14 @@ describe("Transport — L4 HTTP/2 Mesh Proxy & Multi-Node Failover Client", () =
     }
   });
 
-  test("PBT: ClusterFailoverClient handles mixed ECONNREFUSED/502/503/504/timeout faults, never classifies 502/504 as definitePreAcceptFailure, and protects idempotency-key", async () => {
+  test("PBT: ClusterFailoverClient handles mixed ECONNREFUSED/502/503/504/timeout faults, fails closed on 502/503/504 by default (with opt-in 503), and protects idempotency-key", async () => {
     const endpoints = ["http://node-a:8080", "http://node-b:8080", "http://node-c:8080"];
     type NodeFault = "ok" | "econnrefused" | "http_502" | "http_503" | "http_504" | "timeout";
 
     expect(isDefinitePreAcceptFailure(null, 502)).toBe(false);
+    expect(isDefinitePreAcceptFailure(null, 503)).toBe(false);
+    expect(isDefinitePreAcceptFailure(null, 503, { treat503AsPreAccept: true })).toBe(true);
     expect(isDefinitePreAcceptFailure(null, 504)).toBe(false);
-    expect(isDefinitePreAcceptFailure(null, 503)).toBe(true);
 
     await fc.assert(
       fc.asyncProperty(
@@ -475,13 +476,30 @@ describe("Transport — L4 HTTP/2 Mesh Proxy & Multi-Node Failover Client", () =
               caught = e;
             }
             expect(caught).toBeInstanceOf(ClusterSubmitError);
-            const hasAmbiguous = faults.some((f) => f === "http_502" || f === "http_504" || f === "timeout");
+            const hasAmbiguous = faults.some(
+              (f) => f === "http_502" || f === "http_503" || f === "http_504" || f === "timeout",
+            );
             expect((caught as ClusterSubmitError).definitePreAcceptFailure).toBe(!hasAmbiguous);
           }
         },
       ),
       { numRuns: 90 },
     );
+
+    // Explicit opt-in treat503AsPreAccept: true classifies pure 503 failures as definitePreAcceptFailure: true
+    const optIn503Client = new ClusterFailoverClient({
+      endpoints: ["http://node-a:8080", "http://node-b:8080"],
+      treat503AsPreAccept: true,
+      fetchImpl: async () => new Response("Service Unavailable", { status: 503 }),
+    });
+    let caughtOptIn503: unknown;
+    try {
+      await optIn503Client.postIdempotent({ path: "/submit", payload: {}, idempotencyKey: "k-503-optin" });
+    } catch (e) {
+      caughtOptIn503 = e;
+    }
+    expect(caughtOptIn503).toBeInstanceOf(ClusterSubmitError);
+    expect((caughtOptIn503 as ClusterSubmitError).definitePreAcceptFailure).toBe(true);
 
     // Ambiguous 502 on node-a followed by deterministic 400 on node-b MUST preserve definitePreAcceptFailure === false
     const ambig502Then400 = new ClusterFailoverClient({

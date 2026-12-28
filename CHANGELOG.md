@@ -4,6 +4,16 @@ All notable changes to `durable-effects` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and semantic versioning.
 
+## [1.0.2] - 2026-12-28
+
+### Fixed
+
+- **Pure replay-safe recurring hooks (`src/workflows/recurring-job.ts`):** Wrapped both `ctx.recordAudit()` (`recurring_audit:<windowKey>`) and `ctx.onAlertSync()` (`recurring_alert:<windowKey>`) inside `ctx.runStep()`, and removed all remaining direct `Date.now()` calls from `src/workflows/` so every recurring job runs strictly over `DurableExecutionContext`.
+- **Per-leg payload binding & case-insensitive SHA-256 normalization (`src/workflows/obligation.ts`, `src/effects/gateway.ts`):** Derived each obligation leg's `contentSha256` from `(parentContentSha256, legId, channel, payload)` so mutating a single leg's payload cannot silently reuse another leg's digest, and canonicalized valid 64-hex `contentSha256` inputs to lowercase across both `ExternalEffectsGateway` and `runObligationWorkflow`.
+- **PostgreSQL ledger lifecycle & hold-state hygiene (`src/effects/ledger.ts`):** Scoped `PostgresEffectLedger.ensureSchema()` deduplication per ledger instance (removing the global `WeakMap` so a fresh ledger over a reused `Pool` cleanly re-verifies DDL after out-of-band table recreation) and tightened `markHoldNotified()` in both `InMemoryEffectLedger` and `PostgresEffectLedger` to mutate strictly `status = 'ambiguous_hold'` rows.
+- **Fail-closed HTTP `503` default (`src/transport/cluster-client.ts`):** Changed `isDefinitePreAcceptFailure()` and `ClusterFailoverClient` to treat HTTP `503 Service Unavailable` as ambiguous (`false`) by default, with explicit opt-in `{ treat503AsPreAccept: true }` when an ingress guarantees pre-accept-only `503` responses.
+- **Cross-version frozen lockfile & Node.js PG concurrency CI (`.github/workflows/ci.yml`, `bun.lock`, `examples/postgres-payment-and-webhook.ts`):** Normalized `bun.lock` to `lockfileVersion: 1` so both Bun `1.2.23` and Bun `1.5.0` enforce `bun install --frozen-lockfile` cleanly, expanded the Node.js 20/22 CI verification against live PostgreSQL 17 to cover 10-way concurrent races, active lease backoff, stale attempt fencing, and confirmed immutability, added a runnable live PostgreSQL example verified in CI, added `.github/dependabot.yml`, and refined `README.md` diagram & line widths for narrow desktop viewports.
+
 ## [1.0.1] - 2026-12-28
 
 ### Fixed

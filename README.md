@@ -32,18 +32,22 @@ flowchart TD
   PG -->|"2. Lease Acquired (attempt_count = N)"| Ext["External API / Webhook"]
   Ext -->|"ACK received"| Confirm["Fenced Commit (attempt_count = N)\n-> confirmed"]
   Ext -.->|"TCP Drop / SIGKILL"| Retry["Retry After Lease Expiry"]
-  Retry -->|"3. Readback First"| Ext
-  Ext -.->|"Found"| Reconciled["confirmed_via_readback\n(0 duplicate writes)"]
-  Ext -.->|"Definitive Absence"| CAS["CAS Takeover (attempt_count = N+1)\nRe-execute safely"]
-  Ext -.->|"Unknown / Strict"| Hold["ambiguous_hold +\nat-least-once onAmbiguousHold"]
+  Retry -->|"3. Readback First"| RB{"Readback Result"}
+  RB -->|"Found"| Reconciled["confirmed_via_readback"]
+  RB -->|"Definitive Absence"| CAS["CAS Takeover (N+1)\nRe-execute safely"]
+  CAS -.-> Ext
+  RB -->|"Unknown / Strict"| Hold["ambiguous_hold +\nonAmbiguousHold alert"]
+  Confirm --> Safe(["Guaranteed: 0 Duplicate External Writes"])
+  Reconciled --> Safe
+  Hold --> Safe
 ```
 
 | Module | Path | What It Guarantees |
 |---|---|---|
-| **External Effects Gateway & Ledger** | `src/effects/` | Persists `in_flight_unknown` + active execution lease (`lease_expires_at`, anchored to PostgreSQL `clock_timestamp()` by default to eliminate multi-host worker clock skew) via `INSERT ... ON CONFLICT DO NOTHING` *before* network I/O; blocks overlapping concurrent workers during live leases; enforces readback-first recovery, lease-guarded CAS takeover (`expectedAttemptCount`), attempt-fenced completion writes, `confirmed` immutability across all ledger methods, collision-free keys, at-least-once retryable `onAmbiguousHold` (`hold_notified`), and fail-closed `contentSha256` & `deliveryClass` binding. Runtime-agnostic `SqlExecutor` (`wrapBunSql`, `wrapPgPool`). |
-| **Pure Durable Workflows** | `src/workflows/` | `runObligationWorkflow` (multi-leg delivery with lock-free `scheduleWakeup` cancellation, configurable `isCancellationError`, and verified `finalizing` barrier), `evaluateQuietHours` (fixed-offset timezone window math), and `RecurringJob` (cronless epoch-fenced scheduler with monotonic `generation` and monotonic window high-water mark rejecting delayed out-of-order ticks). |
+| **External Effects Gateway & Ledger** | `src/effects/` | Persists `in_flight_unknown` + active execution lease (`lease_expires_at`, anchored to PostgreSQL `clock_timestamp()` by default to eliminate multi-host worker clock skew) via `INSERT ... ON CONFLICT DO NOTHING` *before* network I/O; blocks overlapping concurrent workers during live leases; enforces readback-first recovery, lease-guarded CAS takeover (`expectedAttemptCount`), attempt-fenced completion writes, `confirmed` immutability across all ledger methods, collision-free keys, at-least-once retryable `onAmbiguousHold` (`hold_notified` on `ambiguous_hold` rows only), case-normalized `contentSha256`, and fail-closed `deliveryClass` binding. Runtime-agnostic `SqlExecutor` (`wrapBunSql`, `wrapPgPool`). |
+| **Pure Durable Workflows** | `src/workflows/` | `runObligationWorkflow` (multi-leg delivery with per-leg payload-bound `contentSha256`, lock-free `scheduleWakeup` cancellation, configurable `isCancellationError`, and verified `finalizing` barrier), `evaluateQuietHours` (fixed-offset timezone window math), and `RecurringJob` (cronless epoch-fenced scheduler with monotonic `generation`, monotonic window high-water mark rejecting delayed out-of-order ticks, and replay-safe `ctx.runStep()` wrapping for tasks, audits, and alerts). |
 | **Typed Contract Registry** | `src/contracts/` | Zod-validated event/obligation router with compile-time exhaustive handler checks (`ExhaustiveContractHandlers` + `assertNever`) and explicit `tombstones` blocking retired legacy queues. |
-| **L4 HTTP/2 Failover Proxy & Client** | `src/transport/` | Transparent TCP/h2c proxy with real HTTP/2 `GET /_healthz` readiness probing (catches frozen event loops with open TCP sockets), symmetric race-safe 3-tier circuit breaker (`mergeProbeResult`), TCP keep-alive & idle timeouts, connection backpressure, and `ClusterFailoverClient` preserving `definitePreAcceptFailure` (treating `502`/`504`/timeouts and post-`200 OK` body read/parse failures on mutating requests as strictly ambiguous, never blindly re-POSTing). |
+| **L4 HTTP/2 Failover Proxy & Client** | `src/transport/` | Transparent TCP/h2c proxy with real HTTP/2 `GET /_healthz` readiness probing (catches frozen event loops with open TCP sockets), symmetric race-safe 3-tier circuit breaker (`mergeProbeResult`), TCP keep-alive & idle timeouts, connection backpressure, and `ClusterFailoverClient` preserving `definitePreAcceptFailure` (failing closed on `502`/`503`/`504`/timeouts — with opt-in `treat503AsPreAccept` — and on post-`200 OK` body failures for mutating requests, never blindly re-POSTing). |
 | **Deterministic Chaos Simulator (DST)** | `src/dst/` | Seeded `xoshiro128**` PRNG + virtual clock + 3-node quorum & network-partition fault model injecting node kills, symmetric partitions, post-commit TCP drops, worker `SIGKILL`s, and replay determinism checks (`ReplayDeterminismError`) with bit-for-bit SHA-256 `stateHash` verification. |
 
 Deep dive: see [ARCHITECTURE.md](./ARCHITECTURE.md).
@@ -71,12 +75,11 @@ While an active attempt still holds a live lease (`now < leaseExpiresAtIso`), co
 Every release publishes a prebuilt ESM + `.d.ts` tarball and `SHA256SUMS` on [GitHub Releases](https://github.com/Stranmor/durable-effects/releases):
 
 ```bash
-curl -fsSLO \
-  https://github.com/Stranmor/durable-effects/releases/download/v1.0.1/durable-effects-1.0.1.tgz
-curl -fsSLO \
-  https://github.com/Stranmor/durable-effects/releases/download/v1.0.1/SHA256SUMS
+BASE="https://github.com/Stranmor/durable-effects/releases/download/v1.0.2"
+curl -fsSLO "${BASE}/durable-effects-1.0.2.tgz"
+curl -fsSLO "${BASE}/SHA256SUMS"
 sha256sum -c SHA256SUMS
-npm install ./durable-effects-1.0.1.tgz   # or: bun add ./durable-effects-1.0.1.tgz
+npm install ./durable-effects-1.0.2.tgz   # or: bun add ./durable-effects-1.0.2.tgz
 ```
 
 ### Build & Run from Source
@@ -104,11 +107,13 @@ bun run dst
 node dist/cli.js dst --seeds=10 --days=30 --brutal --verify-replay
 ```
 
-### Live PostgreSQL Integration Test
+### Live PostgreSQL Example & Integration Test
 
-To run the live PostgreSQL suite (10-way concurrent `INSERT ... ON CONFLICT DO NOTHING` race, active lease blocking, lease-expired CAS takeover, attempt fencing, `planned`/`failed_retryable` transitions, `confirmed` immutability, `wrapPgPool`, and full `ExternalEffectsGateway` recovery against a real PostgreSQL instance using an auto-created & auto-dropped temporary schema):
+To run the standalone PostgreSQL example (`examples/postgres-payment-and-webhook.ts`) and live PostgreSQL test suite (10-way concurrent `INSERT ... ON CONFLICT DO NOTHING` race, active lease blocking, lease-expired CAS takeover, attempt fencing, `planned`/`failed_retryable` transitions, `confirmed` immutability, `wrapPgPool`, and full `ExternalEffectsGateway` recovery against a real PostgreSQL instance using an auto-created & auto-dropped temporary schema):
 
 ```bash
+DATABASE_URL="postgres://user:pass@127.0.0.1:5432/mydb" \
+  bun examples/postgres-payment-and-webhook.ts
 TEST_DATABASE_URL="postgres://user:pass@127.0.0.1:5432/mydb" bun test
 ```
 
@@ -121,13 +126,14 @@ $ bun src/cli.ts dst --seeds 50 --days 30 --brutal --verify-replay
 
 durable-effects DST (50 seeds × 30 virtual days = 1500 days, BRUTAL chaos)
 ──────────────────────────────────────────────────────────────────────────────
-  Wall time:                2210 ms
+  Wall time:                2531 ms
   Obligations converged:    4500 (10760 external effects, 2946 wallet entries)
   Faults injected:          2369 node kills | 1353 partitions | 6123 worker SIGKILLs
                             5030 post-commit TCP drops | 3488 duplicate triggers
-  Safeguards triggered:     3106 readback saves (prevented dupes) | 486 strict holds | 1541 lease backoffs
+  Safeguards triggered:     3106 readback saves (prevented dupes)
+                            486 strict holds | 1541 lease backoffs
   Invariant violations:     0
-  Seed #1001 stateHash:     dfb8752bd3e053a25d0f3df0a2b6ef19...
+  Seed #1001 stateHash:     459623ed33e6b2bcd8ca17d2e0492c53...
   Bit-for-bit replay match: YES (exact SHA-256 match)
 ──────────────────────────────────────────────────────────────────────────────
 ```
@@ -173,7 +179,10 @@ const gateway = new ExternalEffectsGateway<Channel>({
       execute: async (intent, idempotencyKey) => {
         const res = await fetch("https://partner.example/hooks", {
           method: "POST",
-          headers: { "content-type": "application/json", "idempotency-key": idempotencyKey },
+          headers: {
+            "content-type": "application/json",
+            "idempotency-key": idempotencyKey,
+          },
           body: JSON.stringify(intent.payload),
         });
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
@@ -181,10 +190,11 @@ const gateway = new ExternalEffectsGateway<Channel>({
         return { externalId: data.id, externalUrl: null };
       },
       readback: async (_intent, record) => {
-        const res = await fetch(
-          `https://partner.example/hooks?key=${encodeURIComponent(record.idempotencyKey)}`,
-        );
-        if (!res.ok) return { found: false, definitive: false, detail: `HTTP ${res.status}` };
+        const q = encodeURIComponent(record.idempotencyKey);
+        const res = await fetch(`https://partner.example/hooks?key=${q}`);
+        if (!res.ok) {
+          return { found: false, definitive: false, detail: `HTTP ${res.status}` };
+        }
         const data = (await res.json()) as { id?: string };
         return data.id
           ? { found: true, definitive: true, externalId: data.id }
@@ -217,7 +227,11 @@ const outcome = await gateway.execute({
 When an LLM agent retries a tool call after a context retry, timeout, or worker restart, wrapping mutating tools (`send_email`, `issue_refund`, `create_crm_deal`) behind `ExternalEffectsGateway` binds each side effect to a canonical `contentSha256` and guarantees it executes at most once:
 
 ```ts
-const toolPayload = { to: "ops@client.example", subject: "Invoice #401", body: "Payment received." };
+const toolPayload = {
+  to: "ops@client.example",
+  subject: "Invoice #401",
+  body: "Payment received.",
+};
 
 const toolOutcome = await agentEffectsGateway.execute({
   scope: `agent:${sessionId}`,
@@ -226,7 +240,7 @@ const toolOutcome = await agentEffectsGateway.execute({
   contentSha256: computeCanonicalContentSha256(toolPayload),
   payload: toolPayload,
 });
-// On agent loop replay -> returns `confirmed_cached` immediately with 0 duplicate emails.
+// On agent loop replay -> returns `confirmed_cached` immediately (0 duplicate emails).
 ```
 
 ---

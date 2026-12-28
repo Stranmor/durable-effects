@@ -201,7 +201,8 @@ async function main(): Promise<void> {
     console.log(`  Obligations converged:    ${totalObligations} (${totalExternalEffects} external effects, ${totalWalletEntries} wallet entries)`);
     console.log(`  Faults injected:          ${totalNodeKills} node kills | ${totalPartitions} partitions | ${totalWorkerKills} worker SIGKILLs`);
     console.log(`                            ${totalTcpDrops} post-commit TCP drops | ${totalDuplicateTriggers} duplicate triggers`);
-    console.log(`  Safeguards triggered:     ${totalReadbackSaves} readback saves (prevented dupes) | ${totalStrictHolds} strict holds | ${totalLeaseBackoffs} lease backoffs`);
+    console.log(`  Safeguards triggered:     ${totalReadbackSaves} readback saves (prevented dupes)`);
+    console.log(`                            ${totalStrictHolds} strict holds | ${totalLeaseBackoffs} lease backoffs`);
     console.log(`  Invariant violations:     ${totalViolations}`);
     console.log(`  Seed #${startSeed} stateHash:     ${firstSeedHash.slice(0, 32)}...`);
     if (verifyReplay) {

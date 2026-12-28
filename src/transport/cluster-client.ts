@@ -37,19 +37,34 @@ function validateRelativePath(path: string): string {
   return path;
 }
 
+export interface PreAcceptClassificationOptions {
+  /**
+   * When `true`, classifies HTTP `503 Service Unavailable` as a definite pre-accept rejection.
+   * Defaults to `false` (fail-closed), because an L7 proxy or overloaded upstream can return `503`
+   * after forwarding or accepting a mutating request.
+   */
+  readonly treat503AsPreAccept?: boolean;
+}
+
 /**
  * Classifies whether a transport error or HTTP status proves the request was rejected
  * strictly BEFORE the cluster could accept/commit it.
  *
  * Notably:
- * - HTTP `502 Bad Gateway` and `504 Gateway Timeout` are strictly AMBIGUOUS (`false`),
- *   because an upstream node may have committed the mutation before resetting the connection.
- * - HTTP `503 Service Unavailable` and non-408/429 `4xx` responses are pre-accept rejections (`true`).
+ * - HTTP `502 Bad Gateway`, `504 Gateway Timeout`, and by default `503 Service Unavailable`
+ *   are strictly AMBIGUOUS (`false`), because an upstream node or proxy may have committed
+ *   the mutation before dropping/failing the response. Pass `{ treat503AsPreAccept: true }`
+ *   only when your ingress guarantees `503` is never emitted post-accept.
+ * - Non-408/429 `4xx` responses are pre-accept rejections (`true`).
  * - Pre-connect socket errors (`ECONNREFUSED`, `ENOTFOUND`, `EHOSTUNREACH`, etc.) are pre-accept (`true`).
  */
-export function isDefinitePreAcceptFailure(err: unknown, statusCode?: number): boolean {
+export function isDefinitePreAcceptFailure(
+  err: unknown,
+  statusCode?: number,
+  opts?: PreAcceptClassificationOptions,
+): boolean {
   if (typeof statusCode === "number") {
-    if (statusCode === 503) return true;
+    if (statusCode === 503) return opts?.treat503AsPreAccept === true;
     if (statusCode >= 400 && statusCode < 500 && statusCode !== 408 && statusCode !== 429) {
       return true;
     }
@@ -98,6 +113,8 @@ export interface ClusterFailoverClientOptions {
   readonly perEndpointTimeoutMs?: number;
   readonly maxResponseBytes?: number;
   readonly routingStrategy?: EndpointRoutingStrategy;
+  /** Opt in to classifying HTTP `503` as definite pre-accept (default: `false`, fail-closed). */
+  readonly treat503AsPreAccept?: boolean;
   readonly fetchImpl?: FetchLike;
 }
 
@@ -157,6 +174,7 @@ export class ClusterFailoverClient {
   readonly routingStrategy: EndpointRoutingStrategy;
   private readonly perEndpointTimeoutMs: number;
   private readonly maxResponseBytes: number;
+  private readonly treat503AsPreAccept: boolean;
   private readonly fetchImpl: FetchLike;
   private rrCursor = 0;
 
@@ -167,6 +185,7 @@ export class ClusterFailoverClient {
     const rawMaxBytes = opts.maxResponseBytes ?? 1_048_576;
     this.maxResponseBytes =
       Number.isFinite(rawMaxBytes) && rawMaxBytes >= 1024 ? Math.floor(rawMaxBytes) : 1_048_576;
+    this.treat503AsPreAccept = opts.treat503AsPreAccept === true;
     this.fetchImpl = opts.fetchImpl ?? ((url, init) => fetch(url, init));
   }
 
@@ -308,7 +327,7 @@ export class ClusterFailoverClient {
             endpointErrors: [...errors, `${endpoint}: HTTP ${resp.status} ${bodySnippet}`],
           });
         }
-        if (!isDefinitePreAcceptFailure(null, resp.status)) {
+        if (!isDefinitePreAcceptFailure(null, resp.status, { treat503AsPreAccept: this.treat503AsPreAccept })) {
           allDefinitePreAccept = false;
         }
         errors.push(`${endpoint}: HTTP ${resp.status} ${bodySnippet}`);

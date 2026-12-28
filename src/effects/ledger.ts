@@ -12,11 +12,8 @@ import type {
  * Works identically with Bun's native `SQL` (`wrapBunSql`), `node-postgres` (`wrapPgPool`),
  * `postgres.js`, or any custom transaction runner.
  */
-const RAW_CLIENT_KEY = Symbol("durable_effects_raw_sql_client");
-
 export interface SqlExecutor {
   query(sql: string, params?: readonly unknown[]): Promise<Record<string, unknown>[]>;
-  readonly [RAW_CLIENT_KEY]?: object;
 }
 
 /**
@@ -26,7 +23,6 @@ export function wrapBunSql(sqlClient: {
   unsafe: (query: string, values?: unknown[]) => Promise<unknown>;
 }): SqlExecutor {
   return {
-    [RAW_CLIENT_KEY]: sqlClient as object,
     async query(sql: string, params: readonly unknown[] = []): Promise<Record<string, unknown>[]> {
       const rows = await sqlClient.unsafe(sql, [...params]);
       return Array.isArray(rows) ? (rows as Record<string, unknown>[]) : [];
@@ -41,7 +37,6 @@ export function wrapPgPool(pool: {
   query: (text: string, values?: unknown[]) => Promise<{ rows: Record<string, unknown>[] }>;
 }): SqlExecutor {
   return {
-    [RAW_CLIENT_KEY]: pool as object,
     async query(sql: string, params: readonly unknown[] = []): Promise<Record<string, unknown>[]> {
       const res = await pool.query(sql, [...params]);
       return Array.isArray(res?.rows) ? res.rows : [];
@@ -339,7 +334,7 @@ export class InMemoryEffectLedger<TChannel extends string = string>
 
   async markHoldNotified(input: { idempotencyKey: string; nowIso: string }): Promise<void> {
     const existing = this.records.get(input.idempotencyKey);
-    if (!existing || existing.status === "confirmed") return;
+    if (!existing || existing.status !== "ambiguous_hold") return;
     this.records.set(input.idempotencyKey, {
       ...existing,
       updatedAtIso: input.nowIso,
@@ -429,7 +424,6 @@ function mapPgRow<TChannel extends string>(row: Record<string, unknown>): Effect
 }
 
 const VALID_PG_IDENT = /^[a-z_][a-z0-9_]{0,62}$/;
-const ensuredSchemaByExec = new WeakMap<object, Map<string, Promise<void>>>();
 
 function buildScopeStatusIndexName(tableName: string): string {
   if (tableName.length <= 46) {
@@ -480,6 +474,7 @@ export class PostgresEffectLedger<TChannel extends string = string>
   private readonly schema: string;
   private readonly tableName: string;
   private readonly clockSource: "database" | "caller";
+  private ensurePromise: Promise<void> | null = null;
 
   constructor(
     private readonly sql: SqlExecutor,
@@ -516,15 +511,7 @@ export class PostgresEffectLedger<TChannel extends string = string>
   }
 
   async ensureSchema(): Promise<void> {
-    const cacheOwner = this.sql[RAW_CLIENT_KEY] ?? (this.sql as object);
-    let inflight = ensuredSchemaByExec.get(cacheOwner);
-    if (!inflight) {
-      inflight = new Map<string, Promise<void>>();
-      ensuredSchemaByExec.set(cacheOwner, inflight);
-    }
-    const cacheKey = `${this.schema}.${this.tableName}`;
-    const existingPromise = inflight.get(cacheKey);
-    if (existingPromise) return existingPromise;
+    if (this.ensurePromise) return this.ensurePromise;
 
     const runDdl = async (): Promise<void> => {
       const createTableSql = `
@@ -575,10 +562,10 @@ export class PostgresEffectLedger<TChannel extends string = string>
     };
 
     const promise = runDdl().catch((err) => {
-      inflight!.delete(cacheKey);
+      this.ensurePromise = null;
       throw err;
     });
-    inflight.set(cacheKey, promise);
+    this.ensurePromise = promise;
     return promise;
   }
 
@@ -1256,7 +1243,7 @@ export class PostgresEffectLedger<TChannel extends string = string>
             ),
             updated_at = clock_timestamp()
         WHERE idempotency_key = $1
-          AND status <> 'confirmed'
+          AND status = 'ambiguous_hold'
         `,
         [input.idempotencyKey],
       );
@@ -1269,7 +1256,7 @@ export class PostgresEffectLedger<TChannel extends string = string>
       SET meta_json = COALESCE(meta_json, '{}'::jsonb) || ($2::text)::jsonb,
           updated_at = $3::timestamptz
       WHERE idempotency_key = $1
-        AND status <> 'confirmed'
+        AND status = 'ambiguous_hold'
       `,
       [input.idempotencyKey, metaPatch, input.nowIso],
     );

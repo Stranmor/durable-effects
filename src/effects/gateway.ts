@@ -28,12 +28,13 @@ export class RetryableEffectError extends Error {
 const MAX_CANONICAL_DEPTH = 64;
 const VALID_CONTENT_SHA256 = /^[0-9a-f]{64}$/i;
 
-function assertValidContentSha256(contentSha256: string): void {
+export function normalizeContentSha256(contentSha256: string): string {
   if (typeof contentSha256 !== "string" || !VALID_CONTENT_SHA256.test(contentSha256)) {
     throw new Error(
       `Fail-closed: contentSha256 must be a 64-character hex SHA-256 digest, got "${String(contentSha256).slice(0, 80)}"`,
     );
   }
+  return contentSha256.toLowerCase();
 }
 
 function escapeCanonicalObjectKey(key: string): string {
@@ -136,8 +137,11 @@ export function computeEffectIdempotencyKey<TChannel extends string = string>(in
   entityId: string;
   contentSha256: string;
 }): string {
+  const canonicalSha = VALID_CONTENT_SHA256.test(input.contentSha256)
+    ? input.contentSha256.toLowerCase()
+    : input.contentSha256;
   const digest = createHash("sha256")
-    .update(JSON.stringify([input.scope, input.channel, input.entityId, input.contentSha256]))
+    .update(JSON.stringify([input.scope, input.channel, input.entityId, canonicalSha]))
     .digest("hex")
     .slice(0, 32);
   const safeScope = input.scope.replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 24) || "scope";
@@ -214,14 +218,14 @@ export class ExternalEffectsGateway<TChannel extends string = string> {
   async inspectEffect(
     intent: Pick<EffectIntent<TChannel>, "scope" | "entityId" | "channel" | "contentSha256" | "idempotencyKey">,
   ): Promise<EffectLedgerRecord<TChannel> | null> {
-    assertValidContentSha256(intent.contentSha256);
+    const contentSha256 = normalizeContentSha256(intent.contentSha256);
     const idempotencyKey =
       intent.idempotencyKey?.trim() ||
       computeEffectIdempotencyKey({
         scope: intent.scope,
         channel: intent.channel,
         entityId: intent.entityId,
-        contentSha256: intent.contentSha256,
+        contentSha256,
       });
     return this.ledger.get(idempotencyKey);
   }
@@ -247,14 +251,17 @@ export class ExternalEffectsGateway<TChannel extends string = string> {
   }
 
   private async executeInternal(
-    intent: EffectIntent<TChannel>,
+    rawIntent: EffectIntent<TChannel>,
     reconcileOnly: boolean,
   ): Promise<EffectExecutionOutcome<TChannel> | null> {
-    const adapter = this.adapters[intent.channel];
+    const adapter = this.adapters[rawIntent.channel];
     if (!adapter) {
-      throw new Error(`No external effect adapter registered for channel "${intent.channel}"`);
+      throw new Error(`No external effect adapter registered for channel "${rawIntent.channel}"`);
     }
-    assertValidContentSha256(intent.contentSha256);
+    const intent: EffectIntent<TChannel> = {
+      ...rawIntent,
+      contentSha256: normalizeContentSha256(rawIntent.contentSha256),
+    };
     if (intent.deliveryClass !== undefined && intent.deliveryClass !== adapter.deliveryClass) {
       throw new Error(
         `Fail-closed: intent deliveryClass "${intent.deliveryClass}" does not match adapter deliveryClass "${adapter.deliveryClass}" for channel "${intent.channel}"`,

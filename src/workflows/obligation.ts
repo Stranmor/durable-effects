@@ -1,6 +1,7 @@
 import {
   ExternalEffectsGateway,
   computeCanonicalContentSha256,
+  normalizeContentSha256,
 } from "../effects/gateway.ts";
 import type { EffectExecutionOutcome } from "../effects/types.ts";
 import { evaluateQuietHours } from "./quiet-hours.ts";
@@ -149,12 +150,13 @@ export async function runObligationWorkflow<TChannel extends string = string>(
   gateway: ExternalEffectsGateway<TChannel>,
   input: ObligationInput<TChannel>,
 ): Promise<ObligationState<TChannel>> {
+  const normalizedContentSha256 = normalizeContentSha256(input.contentSha256);
   const existing = await ctx.getState<ObligationState<TChannel>>(STATE_KEY);
 
   // Fail-closed identity guard in ALL lifecycle states (including sleeping and finalizing)
-  if (existing && existing.contentSha256 !== input.contentSha256) {
+  if (existing && existing.contentSha256 !== normalizedContentSha256) {
     throw new Error(
-      `Fail-closed: Obligation key "${ctx.key}" already bound to contentSha256=${existing.contentSha256} (lifecycle=${existing.lifecycle}), refusing ${input.contentSha256}`,
+      `Fail-closed: Obligation key "${ctx.key}" already bound to contentSha256=${existing.contentSha256} (lifecycle=${existing.lifecycle}), refusing ${normalizedContentSha256}`,
     );
   }
   if (
@@ -181,7 +183,7 @@ export async function runObligationWorkflow<TChannel extends string = string>(
         obligationKey: ctx.key,
         scope: input.scope,
         entityId: input.entityId,
-        contentSha256: input.contentSha256,
+        contentSha256: normalizedContentSha256,
         lifecycle: "pending",
         scheduledWakeupIso: input.scheduledForIso ?? null,
         startedAtIso: nowIso,
@@ -295,6 +297,13 @@ export async function runObligationWorkflow<TChannel extends string = string>(
       continue;
     }
 
+    const legContentSha256 = computeCanonicalContentSha256({
+      parentContentSha256: normalizedContentSha256,
+      legId: leg.legId,
+      channel: leg.channel,
+      payload: leg.payload,
+    });
+
     // If we crossed into quiet hours before finishing all legs:
     // - For an already `in_flight_unknown` / `ambiguous_hold` / terminal leg, run `reconcileExisting()`
     //   immediately so readback confirmation & escalation NEVER sleep 11 hours, while guaranteeing
@@ -316,7 +325,7 @@ export async function runObligationWorkflow<TChannel extends string = string>(
           scope: input.scope,
           entityId: `${input.entityId}:${leg.legId}`,
           channel: leg.channel,
-          contentSha256: input.contentSha256,
+          contentSha256: legContentSha256,
           payload: leg.payload,
         };
         const reconciled = await ctx.runStep<EffectExecutionOutcome<TChannel> | null>(
@@ -366,7 +375,7 @@ export async function runObligationWorkflow<TChannel extends string = string>(
           scope: input.scope,
           entityId: `${input.entityId}:${leg.legId}`,
           channel: leg.channel,
-          contentSha256: input.contentSha256,
+          contentSha256: legContentSha256,
           payload: leg.payload,
         });
       },

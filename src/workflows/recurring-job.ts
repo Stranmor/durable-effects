@@ -292,6 +292,7 @@ interface ActionDelta {
 async function syncTelemetryAndAlerts<TChannel extends string>(
   ctx: RecurringJobContext,
   existing: RecurringJobState<TChannel>,
+  windowKey: string,
   taskLabel: string,
   result: RecurringTaskRunResult,
 ): Promise<{
@@ -303,17 +304,23 @@ async function syncTelemetryAndAlerts<TChannel extends string>(
 }> {
   let lastAuditError: string | null = null;
   if (ctx.recordAudit) {
-    try {
-      await ctx.recordAudit({
-        jobId: existing.jobId,
-        taskName: taskLabel,
-        scope: existing.scope,
-        result,
-      });
-    } catch (err) {
-      // Never freeze the recurring cadence on telemetry outage, but surface the failure durably in state.
-      lastAuditError = (err instanceof Error ? err.message : String(err)).slice(0, 240);
-    }
+    lastAuditError = await ctx.runStep<string | null>(
+      `recurring_audit:${windowKey}`,
+      async () => {
+        try {
+          await ctx.recordAudit!({
+            jobId: existing.jobId,
+            taskName: taskLabel,
+            scope: existing.scope,
+            result,
+          });
+          return null;
+        } catch (err) {
+          // Never freeze the recurring cadence on telemetry outage, but surface the failure durably in state.
+          return (err instanceof Error ? err.message : String(err)).slice(0, 240);
+        }
+      },
+    );
   }
 
   const consecutiveFailures = result.ok ? 0 : existing.consecutiveFailures + 1;
@@ -324,21 +331,33 @@ async function syncTelemetryAndAlerts<TChannel extends string>(
   const shouldOpen = !result.ok && consecutiveFailures >= existing.alertAfterConsecutiveFailures;
   const shouldResolve = result.ok && (existing.alertOpen || existing.consecutiveFailures > 0);
   if ((shouldOpen || shouldResolve) && ctx.onAlertSync) {
-    try {
-      const sync = await ctx.onAlertSync({
-        jobId: existing.jobId,
-        ok: result.ok,
-        consecutiveFailures,
-        error: result.error,
-        executedHost: result.executedHost ?? null,
-      });
-      if (sync.synced) {
-        if (shouldOpen && sync.action === "opened") alertOpen = true;
-        else if (shouldResolve) alertOpen = false;
-      }
-    } catch (err) {
-      lastAlertSyncError = (err instanceof Error ? err.message : String(err)).slice(0, 240);
-    }
+    const alertStep = await ctx.runStep<{ alertOpen: boolean; lastAlertSyncError: string | null }>(
+      `recurring_alert:${windowKey}`,
+      async () => {
+        try {
+          const sync = await ctx.onAlertSync!({
+            jobId: existing.jobId,
+            ok: result.ok,
+            consecutiveFailures,
+            error: result.error,
+            executedHost: result.executedHost ?? null,
+          });
+          let nextAlertOpen = existing.alertOpen;
+          if (sync.synced) {
+            if (shouldOpen && sync.action === "opened") nextAlertOpen = true;
+            else if (shouldResolve) nextAlertOpen = false;
+          }
+          return { alertOpen: nextAlertOpen, lastAlertSyncError: null };
+        } catch (err) {
+          return {
+            alertOpen: existing.alertOpen,
+            lastAlertSyncError: (err instanceof Error ? err.message : String(err)).slice(0, 240),
+          };
+        }
+      },
+    );
+    alertOpen = alertStep.alertOpen;
+    lastAlertSyncError = alertStep.lastAlertSyncError;
   }
 
   return { consecutiveFailures, failuresTotal, alertOpen, lastAuditError, lastAlertSyncError };
@@ -361,7 +380,6 @@ async function executeRecurringAction<TChannel extends string>(
     const result = await ctx.runStep<RecurringTaskRunResult>(
       `recurring_task:${windowKey}`,
       async () => {
-        const startedAtMs = Date.now();
         try {
           return await ctx.executeTask!({
             jobId: existing.jobId,
@@ -373,13 +391,13 @@ async function executeRecurringAction<TChannel extends string>(
         } catch (taskErr) {
           return {
             ok: false,
-            durationMs: Math.max(0, Date.now() - startedAtMs),
+            durationMs: 0,
             error: (taskErr instanceof Error ? taskErr.message : String(taskErr)).slice(0, 320),
           };
         }
       },
     );
-    const telemetry = await syncTelemetryAndAlerts(ctx, existing, taskName, result);
+    const telemetry = await syncTelemetryAndAlerts(ctx, existing, windowKey, taskName, result);
 
     return {
       outcome: result.ok ? "task_ok" : "task_failed",
@@ -419,7 +437,7 @@ async function executeRecurringAction<TChannel extends string>(
     outcome.error === null &&
     outcome.outcome !== "failed_terminal" &&
     outcome.outcome !== "ambiguous_hold";
-  const telemetry = await syncTelemetryAndAlerts(ctx, existing, String(channel), {
+  const telemetry = await syncTelemetryAndAlerts(ctx, existing, windowKey, String(channel), {
     ok,
     durationMs: 0,
     executedHost: null,
